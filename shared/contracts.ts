@@ -1,6 +1,12 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import {
+  AgentSyncStatusSchema, EffectiveDecisionSourceSchema, MemberResolutionStatusSchema,
+  RosterCallSourceSchema, RosterSnapshotSchema,
+} from "./roster-timeline.ts";
 import { FeatureValueSchema, SessionMemberOverridesMapSchema, TeamPresetSchema } from "./settings.ts";
+
+export { AgentSyncStatusSchema, EffectiveDecisionSourceSchema, MemberResolutionStatusSchema };
 
 const providerControlFields = {
   key: z.string(),
@@ -33,8 +39,6 @@ export const ProviderCatalogModelSchema = ProviderCatalogModeSchema.extend({
   defaultThinkingOptionId: z.string().optional(),
   thinkingOptions: z.array(ProviderCatalogThinkingOptionSchema),
 });
-export const MemberResolutionStatusSchema = z.enum(["explicit", "auto-matched", "fallback-host", "fallback-caller", "unresolved"]);
-export const AgentSyncStatusSchema = z.enum(["in-sync", "update-in-place", "replace-provider", "unresolved"]);
 export const ResolvedMemberSummarySchema = z.object({
   memberId: z.string(),
   roleId: z.string(),
@@ -60,9 +64,6 @@ export const ProviderCatalogEntrySchema = z.object({
   models: z.array(ProviderCatalogModelSchema),
   controls: z.array(ProviderCatalogControlSchema),
 });
-export const EffectiveDecisionSourceSchema = z.enum([
-  "agent-metadata", "workspace-override", "excluded-directory", "global-default",
-]);
 export const WorkspaceTeamAgentSchema = z.object({
   agentId: z.string(),
   title: z.string().nullable(),
@@ -131,6 +132,18 @@ export const previewCommanderPromptOutputSchema = z.object({
   rolePrompt: z.string().nullable(),
   resolvedMembers: z.array(ResolvedMemberSummarySchema),
 });
+export const rosterCallDetailInputSchema = z.object({
+  agentId: z.string().min(1),
+  callId: z.string().min(1).optional(),
+  timestamp: z.string().optional(),
+});
+export const rosterCallDetailOutputSchema = z.object({
+  found: z.boolean(),
+  source: RosterCallSourceSchema.nullable(),
+  recordedAt: z.string().nullable(),
+  snapshot: RosterSnapshotSchema.nullable(),
+  error: z.string().nullable(),
+});
 
 export const getProviderCatalogRpc = defineRpc({
   name: "team.provider_catalog", input: providerCatalogInputSchema, output: providerCatalogOutputSchema,
@@ -143,6 +156,9 @@ export const getWorkspaceTeamStateRpc = defineRpc({
 });
 export const previewCommanderPromptRpc = defineRpc({
   name: "team.preview_prompt", input: previewCommanderPromptInputSchema, output: previewCommanderPromptOutputSchema,
+});
+export const getRosterCallDetailRpc = defineRpc({
+  name: "team.roster_call_detail", input: rosterCallDetailInputSchema, output: rosterCallDetailOutputSchema,
 });
 
 export type ProviderCatalogControl = z.infer<typeof ProviderCatalogControlSchema>;
@@ -162,3 +178,5 @@ export type WorkspaceTeamStateInput = z.infer<typeof workspaceTeamStateInputSche
 export type WorkspaceTeamStateOutput = z.infer<typeof workspaceTeamStateOutputSchema>;
 export type PreviewCommanderPromptInput = z.infer<typeof previewCommanderPromptInputSchema>;
 export type PreviewCommanderPromptOutput = z.infer<typeof previewCommanderPromptOutputSchema>;
+export type RosterCallDetailInput = z.infer<typeof rosterCallDetailInputSchema>;
+export type RosterCallDetailOutput = z.infer<typeof rosterCallDetailOutputSchema>;

@@ -6,6 +6,8 @@ import type {
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { ComposerTeamControl } from "./client/composer-control.tsx";
 import { messages } from "./client/messages.ts";
+import { transformRosterToolCall } from "./client/roster-timeline-model.ts";
+import { TeamRosterTimelineCard } from "./client/roster-timeline.tsx";
 import { TeamMainScreen, TeamSettingsScreen } from "./client/settings-screen.tsx";
 import {
   bindSettingsStore,
@@ -25,6 +27,11 @@ import {
 } from "./client/team-state.ts";
 import { TEAM_MANAGER_ICON } from "./shared/icon.ts";
 import { resolveEffectiveTeamConfig } from "./shared/policy.ts";
+import {
+  ROSTER_TIMELINE_KIND,
+  ROSTER_TIMELINE_VERSION,
+  RosterTimelineItemDataSchema,
+} from "./shared/roster-timeline.ts";
 import { METADATA_KEYS, SETTINGS_ID } from "./shared/settings.ts";
 
 function TeamSidebarItem({
@@ -257,6 +264,19 @@ export default function contribute(client: PluginClientContext) {
     },
   });
 
+  const removeRosterTimelineTransformer = client.addTimelineTransformer({
+    id: "team-roster-call",
+    query: { itemType: "tool_call" },
+    transform: transformRosterToolCall,
+  });
+
+  const removeRosterTimelineRenderer = client.addTimelineRenderer({
+    kind: ROSTER_TIMELINE_KIND,
+    version: ROSTER_TIMELINE_VERSION,
+    schema: RosterTimelineItemDataSchema,
+    Component: TeamRosterTimelineCard,
+  });
+
   return () => {
     disposed = true;
     unsubscribeStore();
@@ -265,6 +285,8 @@ export default function contribute(client: PluginClientContext) {
       removeComposerItem = null;
       void remover();
     }
+    void removeRosterTimelineRenderer();
+    void removeRosterTimelineTransformer();
     void removeSlashCommand();
     void removeToggleSessionCommand();
     void removeOpenPanelCommand();

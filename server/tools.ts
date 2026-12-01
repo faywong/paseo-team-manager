@@ -4,11 +4,13 @@ import type { ProviderCatalogEntry, WorkspaceTeamAgent } from "../shared/contrac
 import { evaluateSubagentSync, resolvePresetMembers, resolveTeamMember, summarizeResolvedMember, type ResolvedTeamMember } from "../shared/catalog-defaults.ts";
 import { isSubagentLabels, normalizeDirectoryPath, resolveEffectiveTeamConfig, resolveSubagentRoleId } from "../shared/policy.ts";
 import { buildMemberCreateAgentParams, type DriftedSubagentPromptItem } from "../shared/prompt-builder.ts";
+import { RosterSnapshotSchema, type RosterSnapshot } from "../shared/roster-timeline.ts";
 import {
   AUTO_PROVIDER, computeMemberConfigFingerprint, FeatureValueSchema, formatProviderModel, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL,
   SessionMemberOverrideSchema, type SessionMemberOverridesMap, type TeamMember, type TeamSettingsValues,
 } from "../shared/settings.ts";
 import type { HostAgent, HostPaseoApi } from "./paseo-types.ts";
+import type { RosterHistory } from "./roster-history.ts";
 
 type PaseoAgent = HostAgent;
 type PaseoApi = HostPaseoApi;
@@ -155,52 +157,84 @@ function formatTeamAgents({ agents, agentListError }: TeamAgentListing): string[
   });
 }
 
+async function buildRosterResult(
+  paseo: PaseoApi,
+  agent: CommanderLocation & Pick<PaseoAgent, "provider" | "metadata"> & Partial<Pick<PaseoAgent, "labels">>,
+  settings: TeamSettingsValues,
+  homeDir: string,
+  catalogProviders: readonly ProviderCatalogEntry[],
+) {
+  const { workspaceId, cwd, provider, metadata, labels } = agent;
+  const { preset, presetId, enabled, source, excludedByDirectory, sessionMemberOverrides } = resolveEffectiveTeamConfig({
+    settings, workspaceId, cwd, metadata, labels, homeDir,
+  });
+  const { resolved } = resolvePresetMembers(preset, catalogProviders, provider);
+  const members = resolved.map((item) => ({
+    ...summarizeResolvedMember(item, Object.hasOwn(sessionMemberOverrides, item.member.roleId.toLowerCase())),
+    name: item.member.name,
+    enabled: item.member.enabled,
+    responsibilities: item.member.responsibilities,
+    createAgentParams: buildMemberCreateAgentParams(item.member, presetId),
+  }));
+  const listing = await listTeamAgents(paseo, agent, homeDir, resolved, presetId, { enabled });
+  const text = [
+    `## ${preset.name}（\`${presetId}\`）`,
+    "",
+    `团队模式 ${enabled ? "已开启" : "已关闭"}。`,
+    "",
+    "### 团队成员",
+    ...members.map(({ name, roleId, enabled: memberEnabled, responsibilities, createAgentParams, status, fallbackReason, overriddenInSession }) =>
+      `- ${name}（\`${roleId}\`，${memberEnabled ? "已启用" : "可选"}，${status}）${overriddenInSession ? " · 当前会话覆盖" : ""}${responsibilities ? ` · ${responsibilities}` : ""}\n  \`${JSON.stringify(createAgentParams)}\`${fallbackReason ? `\n  提示：${fallbackReason}` : ""}`),
+    "",
+    "### 工作区团队子智能体",
+    ...formatTeamAgents(listing),
+    ...(listing.agents.some(({ syncStatus }) => syncStatus === "update-in-place" || syncStatus === "replace-provider")
+      ? ["", "下次向上述角色派发任务前，请按当前同步计划更新或复用匹配会话，无需等待用户额外要求换模型。"]
+      : []),
+  ].join("\n");
+  const structuredContent = { workspaceId, cwd, enabled, source, excludedByDirectory, presetId, preset, members, resolvedMembers: members, sessionMemberOverrides, ...listing };
+  const snapshot = RosterSnapshotSchema.parse({ ...structuredContent, presetName: preset.name, markdownText: text });
+  return { text, structuredContent, snapshot };
+}
+
+export async function resolveAgentLiveRosterSnapshot(
+  paseo: PaseoApi,
+  agentId: string,
+  settings: TeamSettingsValues,
+  homeDir: string,
+  catalogProviders: readonly ProviderCatalogEntry[] | ((cwd: string) => Promise<readonly ProviderCatalogEntry[]>),
+): Promise<RosterSnapshot | null> {
+  const result = await paseo.agents.ref(agentId).refresh();
+  const agent = result?.agent;
+  if (!agent) return null;
+  const providers = typeof catalogProviders === "function" ? await catalogProviders(agent.cwd) : catalogProviders;
+  const { snapshot } = await buildRosterResult(
+    paseo, { ...agent, workspaceId: agent.workspaceId ?? null }, settings, homeDir, providers,
+  );
+  return snapshot;
+}
+
 export function createRosterTool(
   getSettings: () => TeamSettingsValues,
   homeDir: string,
   catalogCache?: CatalogCache,
+  rosterHistory?: Pick<RosterHistory, "record">,
 ) {
   return defineAgentTool({
     name: "team_get_roster",
     title: "当前工作区团队名册",
     description: "只读查询当前团队预设、成员的 create_agent 参数及工作区已有的团队子智能体。新建前可据此复用同角色会话。",
     input: z.object({}),
-    async execute(_input, { agent, paseo }) {
-      const { workspaceId, cwd } = agent;
-      const catalogProviders = catalogCache ? await catalogCache.ensureFresh(paseo, { cwd }) : [];
+    async execute(_input, { agent, paseo, signal }) {
+      const startedAtMs = Date.now();
+      const catalogProviders = catalogCache ? await catalogCache.ensureFresh(paseo, { cwd: agent.cwd }) : [];
       const current = await Promise.resolve().then(() => paseo.agents.ref(agent.id).refresh()).then((result) => result?.agent).catch(() => undefined);
-      const { preset, presetId, enabled, source, excludedByDirectory, sessionMemberOverrides } = resolveEffectiveTeamConfig({
-        settings: getSettings(), workspaceId, cwd, metadata: current ? current.metadata : agent.metadata, labels: current?.labels, homeDir,
-      });
-      const { resolved } = resolvePresetMembers(preset, catalogProviders, agent.provider);
-      const members = resolved.map((item) => ({
-        ...summarizeResolvedMember(item, Object.hasOwn(sessionMemberOverrides, item.member.roleId.toLowerCase())),
-        name: item.member.name,
-        enabled: item.member.enabled,
-        responsibilities: item.member.responsibilities,
-        createAgentParams: buildMemberCreateAgentParams(item.member, presetId),
-      }));
-
-      const listing = await listTeamAgents(paseo, agent, homeDir, resolved, presetId, { enabled });
-      const text = [
-        `## ${preset.name}（\`${presetId}\`）`,
-        "",
-        `团队模式 ${enabled ? "已开启" : "已关闭"}。`,
-        "",
-        "### 团队成员",
-        ...members.map(({ name, roleId, enabled: memberEnabled, responsibilities, createAgentParams, status, fallbackReason, overriddenInSession }) =>
-          `- ${name}（\`${roleId}\`，${memberEnabled ? "已启用" : "可选"}，${status}）${overriddenInSession ? " · 当前会话覆盖" : ""}${responsibilities ? ` · ${responsibilities}` : ""}\n  \`${JSON.stringify(createAgentParams)}\`${fallbackReason ? `\n  提示：${fallbackReason}` : ""}`),
-        "",
-        "### 工作区团队子智能体",
-        ...formatTeamAgents(listing),
-        ...(listing.agents.some(({ syncStatus }) => syncStatus === "update-in-place" || syncStatus === "replace-provider")
-          ? ["", "下次向上述角色派发任务前，请按当前同步计划更新或复用匹配会话，无需等待用户额外要求换模型。"]
-          : []),
-      ].join("\n");
-      return {
-        text,
-        structuredContent: { workspaceId, cwd, enabled, source, excludedByDirectory, presetId, preset, members, resolvedMembers: members, sessionMemberOverrides, ...listing },
-      };
+      const { text, structuredContent, snapshot } = await buildRosterResult(
+        paseo, { ...agent, metadata: current ? current.metadata : agent.metadata, labels: current?.labels },
+        getSettings(), homeDir, catalogProviders,
+      );
+      if (!signal?.aborted) rosterHistory?.record(agent.id, { startedAtMs, completedAtMs: Date.now(), snapshot });
+      return { text, structuredContent };
     },
   });
 }

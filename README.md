@@ -47,6 +47,10 @@ The Commander checks the live roster before assigning work. For the same provide
 
 Model updates preserve existing session permission modes. A new agent can inherit an explicitly configured preset mode when the override keeps that preset's provider. Auto and cross-provider overrides and replacement plans leave the new session's mode to Paseo. If Paseo requires an explicit mode to create the replacement, the user chooses it for the target provider.
 
+## Roster timeline details
+
+The v0.3.4 roster card uses a timeline transformer to recognize `team_get_roster` calls and a renderer to show expandable details. When the provider includes the tool output in the timeline, the card can render the embedded snapshot or text. Otherwise, the read-only `team.roster_call_detail` RPC looks up the call snapshot by agent and timestamp, and binds a matched call ID for repeat views. If there is no reliable match, including after a daemon restart, the RPC returns the current roster with a live fallback label. Call snapshots and bindings are kept in a bounded, in-memory cache with no extra disk persistence.
+
 ## Installation
 
 Install the published GitHub source with:

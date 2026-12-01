@@ -6,6 +6,7 @@ import type { DriftedSubagentPromptItem } from "./shared/prompt-builder.ts";
 import { computeTeamSyncFingerprint } from "./shared/settings.ts";
 import { applyAgentCreateBefore, applyAgentOpenBefore } from "./server/hooks.ts";
 import { registerTeamRpcs } from "./server/rpc.ts";
+import { createRosterHistory } from "./server/roster-history.ts";
 import { createSettingsCache } from "./server/settings-cache.ts";
 import { createRosterTool, createUpdateMemberModelTool, listCommanderDriftedSubagents } from "./server/tools.ts";
 import { createProviderCatalogCache } from "./server/provider-catalog-cache.ts";
@@ -18,7 +19,8 @@ export default function contribute(server: PluginServerContext) {
     if (computeTeamSyncFingerprint(next) !== computeTeamSyncFingerprint(prev)) syncRevision++;
   });
   const catalogCache = createProviderCatalogCache(homeDir);
-  const rosterTool = createRosterTool(cache.getSettings, homeDir, catalogCache);
+  const rosterHistory = createRosterHistory();
+  const rosterTool = createRosterTool(cache.getSettings, homeDir, catalogCache, rosterHistory);
   const updateMemberModelTool = createUpdateMemberModelTool(cache.getSettings, homeDir, catalogCache);
   const removeCreateHook = server.addHook("agent.create.before", async ({ request }, context) => {
     await cache.waitReady();
@@ -46,7 +48,7 @@ export default function contribute(server: PluginServerContext) {
     return applyAgentOpenBefore(request, currentSettings, [rosterTool, updateMemberModelTool], homeDir, providers,
       revision === syncRevision ? driftedSubagents : []);
   });
-  registerTeamRpcs(server, cache, homeDir, catalogCache);
+  registerTeamRpcs(server, cache, homeDir, catalogCache, rosterHistory);
 
   return async () => {
     const results = await Promise.allSettled([
@@ -55,6 +57,7 @@ export default function contribute(server: PluginServerContext) {
       Promise.resolve().then(unsubscribeSettings),
       cache.dispose(),
       Promise.resolve().then(() => catalogCache.dispose()),
+      Promise.resolve().then(() => rosterHistory.clear()),
     ]);
     const errors = results.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
     if (errors.length) throw new AggregateError(errors, "Unable to release all team manager plugin resources.");

@@ -1,17 +1,21 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
-  getProviderCatalogRpc, getProviderControlsRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc,
+  getProviderCatalogRpc, getProviderControlsRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc,
   ProviderCatalogEntrySchema, ProviderCatalogControlSchema,
   type ProviderCatalogInput, type ProviderCatalogOutput, type ProviderControlsInput, type ProviderControlsOutput,
   type WorkspaceTeamStateInput, type WorkspaceTeamStateOutput,
   type PreviewCommanderPromptInput, type PreviewCommanderPromptOutput,
+  type RosterCallDetailInput, type RosterCallDetailOutput,
 } from "../shared/contracts.ts";
 import { resolvePresetMembers, summarizeResolvedMember } from "../shared/catalog-defaults.ts";
 import { resolveEffectiveTeamConfig } from "../shared/policy.ts";
 import { buildCommanderPrompt, buildSubagentRolePrompt } from "../shared/prompt-builder.ts";
+import { formatToolCallErrorText } from "../shared/roster-timeline.ts";
 import { FeatureValueSchema, formatProviderModel, METADATA_KEYS, type TeamSettingsValues } from "../shared/settings.ts";
+import type { ProviderCatalogCache } from "./provider-catalog-cache.ts";
+import type { RosterHistory } from "./roster-history.ts";
 import type { createSettingsCache } from "./settings-cache.ts";
-import { listWorkspaceAgents, planWorkspaceAgentSync, toWorkspaceTeamAgent } from "./tools.ts";
+import { listWorkspaceAgents, planWorkspaceAgentSync, resolveAgentLiveRosterSnapshot, toWorkspaceTeamAgent } from "./tools.ts";
 import type { HostPaseoApi, HostProviderControlsInput, HostProviderSnapshotResult } from "./paseo-types.ts";
 
 type PaseoApi = HostPaseoApi;
@@ -151,11 +155,39 @@ export function handlePreviewCommanderPrompt(
   };
 }
 
+export async function handleRosterCallDetail(
+  { agentId, callId, timestamp }: RosterCallDetailInput,
+  paseo: PaseoApi,
+  settings: Pick<ReturnType<typeof createSettingsCache>, "waitReady" | "getSettings">,
+  homeDir: string,
+  catalogCache?: Pick<ProviderCatalogCache, "bind" | "ensureFresh">,
+  rosterHistory?: Pick<RosterHistory, "findMatch">,
+): Promise<RosterCallDetailOutput> {
+  const missing = { found: false, source: null, recordedAt: null, snapshot: null } as const;
+  try {
+    const match = rosterHistory?.findMatch(agentId, { callId, timestamp });
+    if (match) return { found: true, source: "recorded", ...match, error: null };
+
+    await settings.waitReady();
+    const snapshot = await resolveAgentLiveRosterSnapshot(
+      paseo, agentId, settings.getSettings(), homeDir, catalogCache ? (cwd) => {
+        catalogCache.bind(paseo);
+        return catalogCache.ensureFresh(paseo, { cwd });
+      } : [],
+    );
+    if (!snapshot) return { ...missing, error: `Agent ${agentId} was not found.` };
+    return { found: true, source: "live-fallback", recordedAt: new Date().toISOString(), snapshot, error: null };
+  } catch (error) {
+    return { ...missing, error: formatToolCallErrorText(error) ?? `Unable to load the roster for agent ${agentId}.` };
+  }
+}
+
 export function registerTeamRpcs(
   server: Pick<PluginServerContext, "handle">,
   cache: ReturnType<typeof createSettingsCache>,
   homeDir: string,
-  catalogCache?: import("./provider-catalog-cache.ts").ProviderCatalogCache,
+  catalogCache?: ProviderCatalogCache,
+  rosterHistory?: RosterHistory,
 ): void {
   server.handle(getProviderCatalogRpc, async (input, { paseo }) => {
     catalogCache?.bind(paseo);
@@ -179,4 +211,6 @@ export function registerTeamRpcs(
     const providers = catalogCache ? await catalogCache.ensureFresh(paseo, { cwd: input.cwd }) : [];
     return handlePreviewCommanderPrompt(input, cache.getSettings(), homeDir, providers);
   });
+  server.handle(getRosterCallDetailRpc, (input, { paseo }) =>
+    handleRosterCallDetail(input, paseo, cache, homeDir, catalogCache, rosterHistory));
 }

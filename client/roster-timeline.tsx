@@ -1,0 +1,806 @@
+import {
+  useRpc,
+  useTranslation,
+  type PluginTimelineItemProps,
+} from "@getpaseo/plugin/client";
+import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Pressable, StyleSheet, Text, View } from "react-native";
+import {
+  getRosterCallDetailRpc,
+  type AgentSyncStatus,
+} from "../shared/contracts.ts";
+import { TEAM_MANAGER_ICON } from "../shared/icon.ts";
+import type {
+  RosterCallSource,
+  RosterSnapshot,
+  RosterSnapshotMember,
+  RosterTimelineItemData,
+} from "../shared/roster-timeline.ts";
+import { formatProviderModel } from "../shared/settings.ts";
+import { messages } from "./messages.ts";
+import {
+  describeRosterCardHeaderState,
+  formatLocalTimeHms,
+  formatRosterMemberConfig,
+  getAgentRuntimeStatusTone,
+  getAgentStatusLabelKey,
+  getAgentSyncStatusTone,
+  getHeaderSummaryTone,
+  groupRosterMembers,
+  isPendingSyncStatus,
+  shouldAutoFetchRosterDetail,
+  toSafeIsoTimestamp,
+} from "./roster-timeline-model.ts";
+
+type NullableError = string | null;
+
+interface CachedRosterFetch {
+  readonly source: RosterCallSource | null;
+  readonly recordedAt: string | null;
+  readonly snapshot: RosterSnapshot | null;
+}
+
+function getSyncBadgeLabelKey(
+  syncStatus: AgentSyncStatus,
+):
+  | "rosterTimeline.syncInSyncBadge"
+  | "rosterTimeline.syncUpdateInPlaceBadge"
+  | "rosterTimeline.syncReplaceProviderBadge"
+  | "rosterTimeline.syncUnresolvedBadge" {
+  if (syncStatus === "in-sync") return "rosterTimeline.syncInSyncBadge";
+  if (syncStatus === "update-in-place") {
+    return "rosterTimeline.syncUpdateInPlaceBadge";
+  }
+  if (syncStatus === "replace-provider") {
+    return "rosterTimeline.syncReplaceProviderBadge";
+  }
+  return "rosterTimeline.syncUnresolvedBadge";
+}
+
+export function TeamRosterTimelineCard({
+  agentId,
+  item,
+  timestamp,
+  theme,
+  layout,
+}: PluginTimelineItemProps<RosterTimelineItemData>) {
+  const { t, locale } = useTranslation(messages);
+  const fetchRosterDetail = useRpc(getRosterCallDetailRpc);
+  const data = item.data;
+
+  const [expanded, setExpanded] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [fetched, setFetched] = useState<CachedRosterFetch | null>(null);
+  const [rpcError, setRpcError] = useState<NullableError>(null);
+
+  const mountedRef = useRef(true);
+  const reqIdRef = useRef(0);
+  const hasAutoRequestedRef = useRef(false);
+  const identityKeyRef = useRef(`${agentId}:${data.callId}`);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reqIdRef.current += 1;
+    };
+  }, []);
+
+  const identityKey = `${agentId}:${data.callId}`;
+  useEffect(() => {
+    if (identityKeyRef.current === identityKey) return;
+    identityKeyRef.current = identityKey;
+    reqIdRef.current += 1;
+    hasAutoRequestedRef.current = false;
+    setExpanded(false);
+    setLoading(false);
+    setFetched(null);
+    setRpcError(null);
+  }, [identityKey]);
+
+  const timestampIso = useMemo(
+    () => toSafeIsoTimestamp(timestamp),
+    [timestamp],
+  );
+
+  const loadDetail = useCallback(async () => {
+    const reqId = reqIdRef.current + 1;
+    reqIdRef.current = reqId;
+    setLoading(true);
+    setRpcError(null);
+    try {
+      const result = await fetchRosterDetail({
+        agentId,
+        callId: data.callId || undefined,
+        timestamp: timestampIso,
+      });
+      if (!mountedRef.current || reqIdRef.current !== reqId) return;
+      if (result.snapshot) {
+        setFetched({
+          source: result.source,
+          recordedAt: result.recordedAt,
+          snapshot: result.snapshot,
+        });
+        setRpcError(result.error ?? null);
+      } else {
+        setRpcError(result.error ?? t("rosterTimeline.emptyDetail"));
+      }
+    } catch (err) {
+      if (!mountedRef.current || reqIdRef.current !== reqId) return;
+      setRpcError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (mountedRef.current && reqIdRef.current === reqId) {
+        setLoading(false);
+      }
+    }
+  }, [fetchRosterDetail, agentId, data.callId, timestampIso, t]);
+
+  const autoFetchEligible = shouldAutoFetchRosterDetail(data);
+
+  useEffect(() => {
+    if (!expanded || !autoFetchEligible || hasAutoRequestedRef.current) return;
+    hasAutoRequestedRef.current = true;
+    void loadDetail();
+  }, [expanded, autoFetchEligible, loadDetail]);
+
+  const activeSnapshot = data.embeddedSnapshot ?? fetched?.snapshot ?? null;
+  const activeSource: RosterCallSource | null = data.embeddedSnapshot
+    ? "embedded"
+    : fetched?.snapshot
+      ? (fetched.source ?? "live-fallback")
+      : data.embeddedText
+        ? "embedded"
+        : null;
+  const effectiveError = rpcError ?? data.errorText ?? null;
+
+  const headerState = useMemo(
+    () =>
+      describeRosterCardHeaderState({
+        status: data.status,
+        snapshot: activeSnapshot,
+        hasEmbeddedText: data.embeddedText !== null,
+        hasError: effectiveError !== null,
+      }),
+    [data.status, activeSnapshot, data.embeddedText, effectiveError],
+  );
+
+  const headerSummaryText = useMemo(() => {
+    if (headerState.kind === "snapshot") {
+      if (headerState.pendingSyncCount > 0) {
+        return t("rosterTimeline.snapshotSummaryWithDrift", {
+          preset: headerState.presetName,
+          enabled: headerState.enabledCount,
+          agents: headerState.liveAgentCount,
+          pending: headerState.pendingSyncCount,
+        });
+      }
+      return t("rosterTimeline.snapshotSummary", {
+        preset: headerState.presetName,
+        enabled: headerState.enabledCount,
+        agents: headerState.liveAgentCount,
+      });
+    }
+    if (headerState.kind === "running") {
+      return t("rosterTimeline.runningSummary");
+    }
+    if (headerState.kind === "failed") {
+      return t("rosterTimeline.failedSummary");
+    }
+    if (headerState.kind === "canceled") {
+      return t("rosterTimeline.canceledSummary");
+    }
+    if (headerState.kind === "text") {
+      return t("rosterTimeline.textOutputHint");
+    }
+    return t("rosterTimeline.viewRosterHint");
+  }, [headerState, t]);
+
+  const headerSummaryColor = theme.colors[getHeaderSummaryTone(headerState)];
+  const headerIconColor =
+    headerState.kind === "failed"
+      ? theme.colors.statusDanger
+      : headerState.kind === "running"
+        ? theme.colors.accent
+        : theme.colors.foreground;
+
+  const groupedMembers = useMemo(
+    () => (activeSnapshot ? groupRosterMembers(activeSnapshot.members) : null),
+    [activeSnapshot],
+  );
+
+  const formattedRecordedTime = useMemo(
+    () => formatLocalTimeHms(fetched?.recordedAt ?? null),
+    [fetched?.recordedAt],
+  );
+
+  const isWaiting =
+    loading || (data.status === "running" && !activeSnapshot && !data.embeddedText);
+
+  const styles = useMemo(
+    () =>
+      StyleSheet.create({
+        card: {
+          borderRadius: 10,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface1,
+          overflow: "hidden",
+        },
+        headerPressable: {
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          paddingHorizontal: layout.compact ? 10 : 12,
+          paddingVertical: layout.compact ? 8 : 9,
+          gap: 8,
+        },
+        headerPressed: {
+          backgroundColor: theme.colors.surface2,
+        },
+        headerLeft: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 7,
+          flex: 1,
+          minWidth: 0,
+        },
+        headerTitle: {
+          color: theme.colors.foreground,
+          fontSize: layout.compact ? 12.5 : 13,
+          fontWeight: "600",
+          flexShrink: 0,
+        },
+        headerSummary: {
+          fontSize: layout.compact ? 12 : 12.5,
+          flexShrink: 1,
+          minWidth: 0,
+        },
+        headerRight: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          flexShrink: 0,
+        },
+        runningDot: {
+          width: 7,
+          height: 7,
+          borderRadius: 999,
+          backgroundColor: theme.colors.accent,
+        },
+        bodyWrapper: {
+          borderTopWidth: 1,
+          borderTopColor: theme.colors.border,
+        },
+        bodyScroll: {
+          maxHeight: layout.compact ? 320 : 380,
+        },
+        bodyContent: {
+          padding: layout.compact ? 10 : 12,
+          gap: 10,
+        },
+        metaHeader: {
+          gap: 6,
+        },
+        metaTopRow: {
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 6,
+        },
+        metaTitleRow: {
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          gap: 6,
+          flex: 1,
+          minWidth: 0,
+        },
+        presetTitle: {
+          color: theme.colors.foreground,
+          fontSize: 13,
+          fontWeight: "600",
+        },
+        presetIdText: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 12,
+        },
+        sourceRow: {
+          flexDirection: layout.compact ? "column" : "row",
+          alignItems: layout.compact ? "flex-start" : "center",
+          justifyContent: "space-between",
+          gap: 6,
+        },
+        sourceLabelRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 5,
+          flex: 1,
+          minWidth: 0,
+        },
+        sourceText: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 11.5,
+          flexShrink: 1,
+        },
+        sourceWarningText: {
+          color: theme.colors.statusWarning,
+          fontSize: 11.5,
+          flexShrink: 1,
+        },
+        section: {
+          gap: 6,
+        },
+        sectionTitle: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 12,
+          fontWeight: "600",
+        },
+        listGap: {
+          gap: 6,
+        },
+        itemCard: {
+          backgroundColor: theme.colors.surface2,
+          borderColor: theme.colors.border,
+          borderWidth: 1,
+          borderRadius: 8,
+          paddingHorizontal: layout.compact ? 8 : 10,
+          paddingVertical: layout.compact ? 7 : 8,
+          gap: 4,
+        },
+        itemRow: {
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          gap: 6,
+        },
+        itemName: {
+          color: theme.colors.foreground,
+          fontSize: 12.5,
+          fontWeight: "600",
+        },
+        itemMeta: {
+          color: theme.colors.foreground,
+          fontSize: 12,
+        },
+        mutedText: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 12,
+        },
+        warningText: {
+          color: theme.colors.statusWarning,
+          fontSize: 11.5,
+        },
+        dangerText: {
+          color: theme.colors.statusDanger,
+          fontSize: 12,
+        },
+        pill: {
+          borderRadius: 999,
+          borderWidth: 1,
+          paddingHorizontal: 7,
+          paddingVertical: 1.5,
+          backgroundColor: theme.colors.surface1,
+        },
+        pillText: {
+          fontSize: 11,
+          fontWeight: "600",
+        },
+        statusDot: {
+          width: 7,
+          height: 7,
+          borderRadius: 999,
+        },
+        actionBtn: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 5,
+          borderRadius: 7,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface2,
+          paddingHorizontal: 9,
+          paddingVertical: 4,
+          alignSelf: "flex-start",
+        },
+        actionBtnDisabled: {
+          opacity: 0.45,
+        },
+        actionBtnText: {
+          color: theme.colors.foreground,
+          fontSize: 11.5,
+          fontWeight: "500",
+        },
+        errorBox: {
+          backgroundColor: theme.colors.surface2,
+          borderColor: theme.colors.statusDanger,
+          borderWidth: 1,
+          borderRadius: 8,
+          padding: 10,
+          gap: 6,
+        },
+        errorHeader: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+        },
+        errorTitle: {
+          color: theme.colors.statusDanger,
+          fontSize: 12.5,
+          fontWeight: "600",
+        },
+        loadingRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 7,
+          paddingVertical: 4,
+        },
+        rawBox: {
+          backgroundColor: theme.colors.surface2,
+          borderColor: theme.colors.border,
+          borderWidth: 1,
+          borderRadius: 8,
+          padding: 10,
+        },
+        rawText: {
+          color: theme.colors.foreground,
+          fontSize: 11.5,
+          lineHeight: 17,
+          fontFamily: layout.platform === "ios" ? "Menlo" : "monospace",
+        },
+      }),
+    [theme, layout.compact, layout.platform],
+  );
+
+  const renderPill = (label: string, color: string) => (
+    <View style={[styles.pill, { borderColor: color }]}>
+      <Text style={[styles.pillText, { color }]}>{label}</Text>
+    </View>
+  );
+
+  const renderMemberCard = (member: RosterSnapshotMember, isOptional: boolean) => {
+    const configSummary = formatRosterMemberConfig(member, locale);
+    const isFallback =
+      member.status === "fallback-host" || member.status === "fallback-caller";
+
+    return (
+      <View key={member.roleId} style={styles.itemCard}>
+        <View style={styles.itemRow}>
+          <Text style={styles.itemName}>{member.name}</Text>
+          {renderPill(
+            member.roleId,
+            isOptional ? theme.colors.foregroundMuted : theme.colors.statusSuccess,
+          )}
+          {member.overriddenInSession
+            ? renderPill(
+                t("rosterTimeline.sessionOverrideBadge"),
+                theme.colors.accent,
+              )
+            : null}
+          {member.status === "auto-matched"
+            ? renderPill(t("rosterTimeline.autoBadge"), theme.colors.accent)
+            : isFallback
+              ? renderPill(
+                  t("rosterTimeline.fallbackBadge"),
+                  theme.colors.statusWarning,
+                )
+              : member.status === "unresolved"
+                ? renderPill(
+                    t("rosterTimeline.unresolvedBadge"),
+                    theme.colors.statusDanger,
+                  )
+                : null}
+        </View>
+
+        <Text style={isOptional ? styles.mutedText : styles.itemMeta}>
+          {configSummary || t("panel.autoUnresolvedHint")}
+        </Text>
+
+        {member.fallbackReason ? (
+          <Text style={styles.warningText}>{member.fallbackReason}</Text>
+        ) : null}
+      </View>
+    );
+  };
+
+  const renderRefreshButton = (label: string) => (
+    <Pressable
+      accessibilityRole="button"
+      disabled={loading}
+      onPress={() => void loadDetail()}
+      style={[styles.actionBtn, loading ? styles.actionBtnDisabled : null]}
+    >
+      <Icon name="RefreshCw" size={12} color={theme.colors.foreground} />
+      <Text style={styles.actionBtnText}>{label}</Text>
+    </Pressable>
+  );
+
+  return (
+    <View style={styles.card}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ expanded }}
+        onPress={() => setExpanded((prev) => !prev)}
+        style={({ pressed }) => [
+          styles.headerPressable,
+          pressed ? styles.headerPressed : null,
+        ]}
+      >
+        <View style={styles.headerLeft}>
+          <Icon icon={TEAM_MANAGER_ICON} size={15} color={headerIconColor} />
+          <Text style={styles.headerTitle} numberOfLines={1}>
+            {t("rosterTimeline.title")}
+          </Text>
+          <Text
+            style={[styles.headerSummary, { color: headerSummaryColor }]}
+            numberOfLines={1}
+          >
+            {headerSummaryText}
+          </Text>
+        </View>
+        <View style={styles.headerRight}>
+          {data.status === "running" ? <View style={styles.runningDot} /> : null}
+          <Icon
+            name={expanded ? "ChevronDown" : "ChevronRight"}
+            size={15}
+            color={theme.colors.foregroundMuted}
+          />
+        </View>
+      </Pressable>
+
+      {expanded ? (
+        <View style={styles.bodyWrapper}>
+          <ScrollView
+            style={styles.bodyScroll}
+            contentContainerStyle={styles.bodyContent}
+            nestedScrollEnabled
+          >
+            {effectiveError ? (
+              <View style={styles.errorBox}>
+                <View style={styles.errorHeader}>
+                  <Icon
+                    name="AlertCircle"
+                    size={14}
+                    color={theme.colors.statusDanger}
+                  />
+                  <Text style={styles.errorTitle}>
+                    {t("rosterTimeline.errorTitle")}
+                  </Text>
+                </View>
+                <Text style={styles.dangerText}>{effectiveError}</Text>
+                {renderRefreshButton(t("rosterTimeline.retryAction"))}
+              </View>
+            ) : null}
+
+            {isWaiting ? (
+              <View style={styles.loadingRow}>
+                <Icon name="Loader" size={14} color={theme.colors.accent} />
+                <Text style={styles.mutedText}>
+                  {data.status === "running"
+                    ? t("rosterTimeline.runningDetail")
+                    : t("rosterTimeline.loadingDetail")}
+                </Text>
+              </View>
+            ) : null}
+
+            {activeSnapshot && groupedMembers ? (
+              <>
+                <View style={styles.metaHeader}>
+                  <View style={styles.metaTopRow}>
+                    <View style={styles.metaTitleRow}>
+                      <Text style={styles.presetTitle}>
+                        {activeSnapshot.presetName || activeSnapshot.presetId}
+                      </Text>
+                      <Text style={styles.presetIdText}>
+                        ({activeSnapshot.presetId})
+                      </Text>
+                    </View>
+                    {renderPill(
+                      activeSnapshot.enabled
+                        ? t("rosterTimeline.statusEnabled")
+                        : t("rosterTimeline.statusDisabled"),
+                      activeSnapshot.enabled
+                        ? theme.colors.statusSuccess
+                        : theme.colors.foregroundMuted,
+                    )}
+                  </View>
+
+                  {activeSource ? (
+                    <View style={styles.sourceRow}>
+                      <View style={styles.sourceLabelRow}>
+                        <Icon
+                          name={
+                            activeSource === "live-fallback"
+                              ? "Info"
+                              : activeSource === "recorded"
+                                ? "History"
+                                : "CheckCircle2"
+                          }
+                          size={12}
+                          color={
+                            activeSource === "live-fallback"
+                              ? theme.colors.statusWarning
+                              : theme.colors.foregroundMuted
+                          }
+                        />
+                        <Text
+                          style={
+                            activeSource === "live-fallback"
+                              ? styles.sourceWarningText
+                              : styles.sourceText
+                          }
+                        >
+                          {activeSource === "embedded"
+                            ? t("rosterTimeline.sourceEmbedded")
+                            : activeSource === "recorded"
+                              ? formattedRecordedTime
+                                ? t("rosterTimeline.sourceRecordedAt", {
+                                    time: formattedRecordedTime,
+                                  })
+                                : t("rosterTimeline.sourceRecorded")
+                              : t("rosterTimeline.sourceLiveFallback")}
+                        </Text>
+                      </View>
+                      {activeSource === "live-fallback"
+                        ? renderRefreshButton(t("rosterTimeline.refreshAction"))
+                        : null}
+                    </View>
+                  ) : null}
+
+                  {activeSnapshot.excludedByDirectory ? (
+                    <Text style={styles.warningText}>
+                      {t("panel.excludedByLabel", {
+                        rule: activeSnapshot.excludedByDirectory,
+                      })}
+                    </Text>
+                  ) : null}
+                </View>
+
+                <View style={styles.section}>
+                  <Text style={styles.sectionTitle}>
+                    {t("rosterTimeline.activeMembersTitle", {
+                      count: groupedMembers.enabled.length,
+                    })}
+                  </Text>
+                  {groupedMembers.enabled.length === 0 ? (
+                    <Text style={styles.mutedText}>
+                      {t("rosterTimeline.noMembers")}
+                    </Text>
+                  ) : (
+                    <View style={styles.listGap}>
+                      {groupedMembers.enabled.map((member) =>
+                        renderMemberCard(member, false),
+                      )}
+                    </View>
+                  )}
+                </View>
+
+                {groupedMembers.optional.length > 0 ? (
+                  <View style={styles.section}>
+                    <Text style={styles.sectionTitle}>
+                      {t("rosterTimeline.optionalMembersTitle", {
+                        count: groupedMembers.optional.length,
+                      })}
+                    </Text>
+                    <View style={styles.listGap}>
+                      {groupedMembers.optional.map((member) =>
+                        renderMemberCard(member, true),
+                      )}
+                    </View>
+                  </View>
+                ) : null}
+
+                <View style={styles.section}>
+                  <Text style={styles.sectionTitle}>
+                    {t("rosterTimeline.agentsTitle", {
+                      count: activeSnapshot.agents.length,
+                    })}
+                  </Text>
+                  {activeSnapshot.agentListError ? (
+                    <Text style={styles.warningText}>
+                      {activeSnapshot.agentListError}
+                    </Text>
+                  ) : null}
+                  {activeSnapshot.agents.length === 0 ? (
+                    <Text style={styles.mutedText}>
+                      {t("rosterTimeline.noAgents")}
+                    </Text>
+                  ) : (
+                    <View style={styles.listGap}>
+                      {activeSnapshot.agents.map((agent) => {
+                        const runtimeColor =
+                          theme.colors[getAgentRuntimeStatusTone(agent.status)];
+                        const syncColor = agent.syncStatus
+                          ? theme.colors[getAgentSyncStatusTone(agent.syncStatus)]
+                          : theme.colors.foregroundMuted;
+                        const providerLabel = formatProviderModel(
+                          agent.provider,
+                          agent.model ?? "",
+                        );
+                        const showSyncDetail =
+                          isPendingSyncStatus(agent.syncStatus) &&
+                          Boolean(agent.targetProviderModel || agent.syncReason);
+
+                        return (
+                          <View key={agent.agentId} style={styles.itemCard}>
+                            <View style={styles.itemRow}>
+                              <View
+                                style={[
+                                  styles.statusDot,
+                                  { backgroundColor: runtimeColor },
+                                ]}
+                              />
+                              {renderPill(
+                                agent.roleId,
+                                theme.colors.statusSuccess,
+                              )}
+                              <Text style={styles.itemName}>
+                                {agent.title || agent.agentId}
+                              </Text>
+                              {agent.syncStatus
+                                ? renderPill(
+                                    t(getSyncBadgeLabelKey(agent.syncStatus)),
+                                    syncColor,
+                                  )
+                                : null}
+                            </View>
+                            <Text style={styles.mutedText}>
+                              {t(getAgentStatusLabelKey(agent.status))} ·{" "}
+                              {providerLabel}
+                            </Text>
+                            {showSyncDetail ? (
+                              <Text style={[styles.warningText, { color: syncColor }]}>
+                                {agent.targetProviderModel
+                                  ? t("rosterTimeline.syncTargetHint", {
+                                      target: agent.targetProviderModel,
+                                    })
+                                  : ""}
+                                {agent.targetProviderModel && agent.syncReason
+                                  ? ` · ${agent.syncReason}`
+                                  : (agent.syncReason ?? "")}
+                              </Text>
+                            ) : null}
+                          </View>
+                        );
+                      })}
+                    </View>
+                  )}
+                </View>
+              </>
+            ) : !isWaiting && data.embeddedText ? (
+              <View style={styles.section}>
+                <View style={styles.sourceLabelRow}>
+                  <Icon
+                    name="CheckCircle2"
+                    size={12}
+                    color={theme.colors.foregroundMuted}
+                  />
+                  <Text style={styles.sourceText}>
+                    {t("rosterTimeline.sourceEmbedded")}
+                  </Text>
+                </View>
+                <View style={styles.rawBox}>
+                  <Text selectable style={styles.rawText}>
+                    {data.embeddedText}
+                  </Text>
+                </View>
+              </View>
+            ) : !isWaiting && !effectiveError ? (
+              <View style={styles.section}>
+                <Text style={styles.mutedText}>
+                  {data.status === "canceled"
+                    ? t("rosterTimeline.canceledDetail")
+                    : t("rosterTimeline.emptyDetail")}
+                </Text>
+                {data.status !== "canceled"
+                  ? renderRefreshButton(t("rosterTimeline.refreshAction"))
+                  : null}
+              </View>
+            ) : null}
+          </ScrollView>
+        </View>
+      ) : null}
+    </View>
+  );
+}

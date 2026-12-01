@@ -161,7 +161,7 @@
       - 若生效，追加指挥团队编排 `appendSystemPrompt` 并挂载两个工具。
         - `team_get_roster` 返回生效预设、成员创建参数、会话覆盖标记和工作区存活子智能体。同步计划仅针对当前指挥的子智能体。
         - `team_update_member_model` 根据用户要求更新一个角色，或清除一个或全部角色的会话覆盖。覆盖保存到当前指挥的 metadata，重开会话后继续生效。全局预设和其他会话保留各自设置。
-- 注册 RPC handlers（`getProviderCatalogRpc`、`getWorkspaceTeamStateRpc`、`previewCommanderPromptRpc`）。
+- 注册 RPC handlers（`getProviderCatalogRpc`、`getWorkspaceTeamStateRpc`、`previewCommanderPromptRpc`、`getRosterCallDetailRpc`）。
 
 #### v0.3.0 子智能体同步
 
@@ -177,6 +177,12 @@
 - 新会话覆盖记录基础成员的模型配置指纹。设置页修改或恢复默认后，当前基础配置指纹与记录不符的覆盖从生效预设中剔除。v0.3.0 中没有指纹的旧覆盖继续有效，直到重置或重新写入。
 - 指挥每次派发前通过 `team_get_roster` 获取修改后的设置和同步计划。指挥打开或恢复时，钩子以最多 1 秒的预算读取归属该指挥的存活子智能体，并把偏移计划写入当次打开的指令。查询期间若运行时配置再次变化，指挥使用实时名册重新取得计划。
 - Paseo 0.17.1 的 `reload()` 能取消运行轮次。空闲检查和重载之间也可能开始新轮次。静默重载需要宿主提供原子的空闲检查与重载能力，现有会话通过每次派发前的实时查询获取更新。
+
+#### v0.3.4 名册调用时间线详情
+
+- 客户端通过 `addTimelineTransformer` 识别 `team_get_roster` 并生成版本为 `1` 的 `team-roster-call` 条目，再由 `addTimelineRenderer` 渲染可展开卡片。`shared/roster-timeline.ts` 统一解析提供方返回的结构化快照与 Markdown 文本。
+- 工具保留原有文本和结构化输出，同时记录调用起止时间与快照。`team.roster_call_detail` 是只读 RPC，按会话及时间匹配历史记录，命中后绑定调用 ID。无可靠匹配时刷新当前会话，复用同一套名册构建逻辑，返回标记为 `live-fallback` 的实时快照。
+- 历史为有界内存缓存，最多保留 100 个会话，每个会话最多 20 条快照与 50 个调用绑定，按最近使用淘汰。插件清理时释放缓存，无额外磁盘持久化。
 
 ### 5.3 客户端（`index.client.tsx` + `client/`）
 

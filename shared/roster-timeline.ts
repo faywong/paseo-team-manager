@@ -1,0 +1,127 @@
+import { z } from "zod";
+
+export const ROSTER_TIMELINE_KIND = "team-roster-call";
+export const ROSTER_TIMELINE_VERSION = 1;
+
+export const MemberResolutionStatusSchema = z.enum(["explicit", "auto-matched", "fallback-host", "fallback-caller", "unresolved"]);
+export const AgentSyncStatusSchema = z.enum(["in-sync", "update-in-place", "replace-provider", "unresolved"]);
+export const EffectiveDecisionSourceSchema = z.enum([
+  "agent-metadata", "workspace-override", "excluded-directory", "global-default",
+]);
+
+export const RosterCallSourceSchema = z.enum(["embedded", "recorded", "live-fallback"]);
+export const RosterSnapshotMemberSchema = z.object({
+  roleId: z.string(),
+  name: z.string(),
+  enabled: z.boolean(),
+  responsibilities: z.string().default(""),
+  status: MemberResolutionStatusSchema,
+  configuredProvider: z.string(),
+  configuredModel: z.string(),
+  provider: z.string(),
+  model: z.string(),
+  thinkingOptionId: z.string().default(""),
+  modeId: z.string().default(""),
+  fallbackReason: z.string().nullable().default(null),
+  overriddenInSession: z.boolean().default(false),
+});
+export const RosterSnapshotAgentSchema = z.object({
+  agentId: z.string(),
+  roleId: z.string(),
+  title: z.string().nullable(),
+  provider: z.string(),
+  model: z.string().nullable(),
+  status: z.string(),
+  syncStatus: AgentSyncStatusSchema.nullable().default(null),
+  syncReason: z.string().nullable().default(null),
+  targetProviderModel: z.string().nullable().default(null),
+});
+export const RosterSnapshotSchema = z.object({
+  enabled: z.boolean(),
+  presetId: z.string(),
+  presetName: z.string(),
+  source: EffectiveDecisionSourceSchema.nullable().default(null),
+  excludedByDirectory: z.string().nullable().default(null),
+  members: z.array(RosterSnapshotMemberSchema),
+  agents: z.array(RosterSnapshotAgentSchema),
+  agentListError: z.string().nullable().default(null),
+  markdownText: z.string().nullable().default(null),
+});
+export const RosterTimelineItemDataSchema = z.object({
+  callId: z.string(),
+  toolName: z.string(),
+  status: z.enum(["running", "completed", "failed", "canceled"]),
+  phase: z.enum(["streaming", "complete"]),
+  errorText: z.string().nullable().default(null),
+  embeddedSnapshot: RosterSnapshotSchema.nullable().default(null),
+  embeddedText: z.string().nullable().default(null),
+});
+
+export type RosterCallSource = z.infer<typeof RosterCallSourceSchema>;
+export type RosterSnapshotMember = z.infer<typeof RosterSnapshotMemberSchema>;
+export type RosterSnapshotAgent = z.infer<typeof RosterSnapshotAgentSchema>;
+export type RosterSnapshot = z.infer<typeof RosterSnapshotSchema>;
+export type RosterTimelineItemData = z.infer<typeof RosterTimelineItemDataSchema>;
+
+export function isRosterToolName(name: string): boolean {
+  const normalized = name.trim().toLowerCase();
+  return normalized === "team_get_roster"
+    || normalized === "paseo.team_get_roster"
+    || /^paseo_[a-z0-9_-]*\.team_get_roster$/.test(normalized)
+    || normalized === "mcp_paseo_team_get_roster"
+    || normalized === "mcp__paseo__team_get_roster"
+    || /^mcp__paseo_[a-z0-9_-]*__team_get_roster$/.test(normalized);
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+function nonBlankText(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value : null;
+}
+
+function readContentText(content: unknown): string | null {
+  if (!Array.isArray(content)) return null;
+  const blocks = content.flatMap((value) => {
+    const block = asRecord(value);
+    const text = block?.type === "text" ? nonBlankText(block.text) : null;
+    return text === null ? [] : [text];
+  });
+  return blocks.length ? blocks.join("\n\n") : null;
+}
+
+export function extractEmbeddedRosterOutput(output: unknown): { snapshot: RosterSnapshot | null; text: string | null } {
+  const envelope = asRecord(output);
+  if (!envelope) return { snapshot: null, text: nonBlankText(output) };
+  const text = readContentText(envelope.content) ?? nonBlankText(envelope.text);
+  for (const candidate of [asRecord(envelope.structuredContent), asRecord(envelope.details), envelope]) {
+    if (!candidate) continue;
+    const markdownText = nonBlankText(candidate.markdownText);
+    const parsed = RosterSnapshotSchema.safeParse({
+      ...candidate,
+      presetName: nonBlankText(asRecord(candidate.preset)?.name) ?? nonBlankText(candidate.presetName) ?? candidate.presetId,
+      members: candidate.members ?? candidate.resolvedMembers,
+      markdownText: text !== null && markdownText !== null && text !== markdownText
+        ? `${markdownText}\n\n${text}`
+        : text ?? markdownText,
+    });
+    if (parsed.success) return { snapshot: parsed.data, text: text ?? markdownText };
+  }
+  return { snapshot: null, text };
+}
+
+export function formatToolCallErrorText(error: unknown): string | null {
+  if (error == null || typeof error === "string") return nonBlankText(error);
+  try {
+    const record = asRecord(error);
+    const message = nonBlankText(record?.message) ?? nonBlankText(record?.content);
+    if (message !== null) return message;
+    if (typeof record?.message === "string" || typeof record?.content === "string") return null;
+    return JSON.stringify(error) ?? null;
+  } catch {
+    return null;
+  }
+}

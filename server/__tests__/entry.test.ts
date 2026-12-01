@@ -3,7 +3,9 @@ import { homedir } from "node:os";
 import { test } from "node:test";
 import type { AgentToolDefinition, PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
 import contribute from "../../index.server.ts";
-import { getProviderCatalogRpc, getProviderControlsRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc } from "../../shared/contracts.ts";
+import {
+  getProviderCatalogRpc, getProviderControlsRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc,
+} from "../../shared/contracts.ts";
 import { LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL, parseTeamSettings, teamSettings } from "../../shared/settings.ts";
 import { createSettingsCache } from "../settings-cache.ts";
 import type { HostAgent, HostPaseoApi, HostProviderControlsInput, HostProviderSnapshotResult } from "../paseo-types.ts";
@@ -80,7 +82,9 @@ test("entry registers both hooks and all RPCs, uses a racing settings update and
     if (fixture.cleanupEvents.length === 0) await dispose();
   });
   assert.deepEqual([...fixture.hooks.keys()], ["agent.create.before", "agent.open.before"]);
-  assert.deepEqual([...fixture.handlers.keys()], ["team.provider_catalog", "team.provider_controls", "team.workspace_state", "team.preview_prompt"]);
+  assert.deepEqual([...fixture.handlers.keys()], [
+    "team.provider_catalog", "team.provider_controls", "team.workspace_state", "team.preview_prompt", "team.roster_call_detail",
+  ]);
 
   const defaults = parseTeamSettings({});
   const selected = { ...defaults.presets[0], id: "latest", commanderExtraInstructions: "验证最新配置。" };
@@ -213,9 +217,32 @@ test("entry registers both hooks and all RPCs, uses a racing settings update and
   assert.equal(draftPreview.rolePrompt, null);
   assert.match(draftPreview.commanderPrompt, /可自行处理小型修改/);
 
+  const rosterTool = resumed.tools.find(({ name }) => name === "team_get_roster");
+  assert.ok(rosterTool);
+  const rosterQuery = { agentId: open.agentId, callId: "roster-call", timestamp: new Date().toISOString() };
+  const rosterResult = await rosterTool.execute({}, {
+    agent: {
+      id: open.agentId, workspaceId: open.workspaceId, parentAgentId: null, provider: open.provider,
+      cwd: open.cwd, title: open.title, background: open.background, metadata,
+    },
+    paseo,
+    signal: new AbortController().signal,
+  });
+  const recorded = getRosterCallDetailRpc.output.parse(await call(getRosterCallDetailRpc.name, rosterQuery));
+  assert.equal(recorded.found, true);
+  assert.equal(recorded.source, "recorded");
+  assert.equal(recorded.snapshot?.enabled, true);
+  assert.equal(recorded.snapshot?.markdownText, rosterResult.text);
+  assert.equal(recorded.snapshot?.members.find(({ roleId }) => roleId === "frontend")?.model, "other");
+
   await dispose();
   assert.deepEqual(fixture.cleanupEvents.sort(), ["agent.create.before", "agent.open.before", "settings"]);
   assert.equal(fixture.hooks.size, 0);
+  entries[0] = { ...entries[0], metadata: { [METADATA_KEYS.teamEnabled]: false } };
+  const fallback = getRosterCallDetailRpc.output.parse(await call(getRosterCallDetailRpc.name, rosterQuery));
+  assert.equal(fallback.found, true);
+  assert.equal(fallback.source, "live-fallback");
+  assert.equal(fallback.snapshot?.enabled, false);
 });
 
 test("cache keeps the last valid values across read failures, invalid updates and disposal", async () => {
