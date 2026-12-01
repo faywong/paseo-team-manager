@@ -6,7 +6,7 @@ Paseo Team Manager is a Paseo plugin (`>=0.17.1`) that equips top-level project 
 
 - **Automatic Commander instructions**: New top-level sessions receive structured project coordination instructions, workspace context, active member presets, and ready-to-copy `create_agent` parameters.
 - **Direct-edit boundary**: The default Commander policy forbids direct changes to project business source files. The Commander researches, plans, delegates, reviews diffs, validates tests, and reports results.
-- **Live roster and sync plans**: `team_get_roster` shows the active preset, current model assignments, and drift for the Commander's own live role sessions.
+- **Live roster and sync plans**: `team_get_roster` shows the Core and On-demand roles, their resolved model pools, and drift for the Commander's own live role sessions.
 - **Native Paseo collaboration**: The Commander uses Paseo's native `create_agent` and `send_agent_prompt` tools, with `notifyOnFinish` to preserve completion wakeups and the native Subagents track.
 - **Role isolation and configuration fallback**: Role labels and metadata receive member-specific defaults for model, mode, thinking level, and provider options. Child sessions receive only their role instructions and do not receive Commander instructions.
 - **Cross-platform controls**: A sidebar entry, settings screen, live host provider and model catalog, Composer team selector, `/team` shortcuts, and a `⌘K` Command Center entry provide configuration and status access.
@@ -16,34 +16,40 @@ Completion callbacks flow one way. The Commander dispatches with `notifyOnFinish
 
 ## Default team
 
-The default full-stack preset enables Backend, Frontend, and Advisor. Reviewer, QA, and Explorer are optional.
+The default full-stack preset has three Core roles (常驻): Backend, Frontend, and Advisor. Reviewer, QA, and Explorer are On-demand roles (按需), available when a task or user calls for them.
 
 | Role | Provider and model | Thinking | Mode |
 | --- | --- | --- | --- |
 | Backend | `auto` host-adaptive | host-adaptive | Inherited |
 | Frontend | `auto` host-adaptive | host-adaptive | Inherited |
-| Advisor | `auto` host-adaptive | Prefers `xhigh`, then `high` and `medium` | Inherited |
+| Advisor | `antigravity/gemini-4-carbon`, then `codex/auto/gpt-6.2-astra` when available | `high`, then `xhigh` on Astra | Inherited |
 | Reviewer | `auto` host-adaptive | host-adaptive | Inherited |
 | QA | `auto` host-adaptive | host-adaptive | Inherited |
 | Explorer | `auto` host-adaptive | host-adaptive | Inherited |
 
-The default preset stores `provider: "auto"` and resolves each role against the host's ready Provider catalog. On a typical Magpie-enabled host, backend and QA resolve to Codex `auto/gpt-6.2-sol` with `xhigh`, frontend resolves to Antigravity `gemini-4-neon`, and explorer resolves to Antigravity `gemini-4-hydrogen`. Native Codex, Claude Code, Antigravity-only, and other ready providers receive supported fallbacks. Optional roles start disabled and can be enabled in the team settings.
+The default preset stores `provider: "auto"` and resolves each role against the host's ready provider catalog. On a Magpie-enabled host with those models, Backend and QA resolve to Codex `auto/gpt-6.2-sol` with `xhigh`, Frontend resolves to Antigravity `gemini-4-neon`, and Explorer resolves to Antigravity `gemini-4-hydrogen`. On-demand roles can be made Core in team settings.
 
-The Advisor gives independent second opinions on architecture, technical trade-offs, and root causes. Its instructions limit it to read-only analysis. Auto-match prefers native Gemini on Antigravity (`gemini-4-neon`, then `gemini-4-carbon`), followed by Codex (`auto/gpt-6.2-sol`, then an eligible host default), then Claude or another ready provider with an eligible model.
+## Ordered model pools
+
+An explicitly configured role can save up to six models. It stores its primary in `provider` and `model` and up to five candidates in `additionalModels`. Each entry has its own thinking option, permission mode, and provider features. Entries can share a provider and must have distinct provider and model pairs. The roster lists the available entries in order. If the primary is unavailable, the first ready candidate becomes the effective primary. Commanders can select a candidate for availability, deeper analysis, parallel work, or a second opinion.
+
+The Advisor gives independent, read-only second opinions on architecture, trade-offs, and root causes. Its automatic pool lists Carbon first with `high` thinking and Astra second with `xhigh` thinking and `service_tier: "default"` when supported. A host with one preferred model uses it alone. A host with neither chooses a regular catalog model without a fallback warning. Astra is the single named high-cost exception in automatic selection.
 
 Settings schema v3 adds the Advisor to saved `default-fullstack` presets that lack the role. It goes after Frontend when present, or at the end. Existing role settings and custom presets are preserved by this step. Upgrades from settings v1 first apply the existing model migration.
 
-Auto-match and cross-provider fallback leave the session permission mode unset so the session inherits Paseo's defaults. The plugin applies a preset permission mode only when you explicitly select it for the provider that will run the agent.
+Settings schema v4 fills in `additionalModels: []` for existing members missing that field. It preserves all v3 settings and the fingerprints used by existing single-model session overrides.
+
+Auto-match and fallback inherit Paseo's session permission defaults. When the catalog is available, the plugin applies an explicit preset mode only if the selected model's provider supports it.
 
 The global team switch is a hard gate. When it is disabled, session metadata and workspace overrides cannot enable team behavior. Creation defaults apply only when team mode is enabled for the current directory or workspace and the new agent explicitly carries the team role metadata.
 
 ## Changing models in an existing Commander session
 
-Ask a Commander to change a member's model, for example “Switch backend to `codex/auto/gpt-6.2-sol`.” The Commander uses `team_update_member_model` to save an override for that session. Ask to reset one role or restore all member defaults to clear the corresponding overrides.
+Ask a Commander to change a member's model, for example “Switch backend to `codex/auto/gpt-6.2-sol`.” The Commander uses `team_update_member_model` to save an override that locks the role to one model for that session. Clearing the override restores the role's full preset pool.
 
 Starting in v0.3.1, editing a role's model configuration or restoring its defaults in Settings supersedes a session override saved against a different configuration. Overrides from v0.3.0 stay active until reset or rewritten. On the next task, an existing Commander reads the latest roster before dispatching. When a Commander opens or resumes, its instructions also include any detected sync plans for its existing subagents. Paseo 0.17.1's reload API can interrupt a turn, so active sessions get freshness through the live roster.
 
-The Commander checks the live roster before assigning work. For the same provider, it uses native `update_agent` to apply changes to the model, thinking level, or supported options while preserving the subagent's context. If the provider changes and the Commander has no reusable session on the target provider, it creates a replacement, hands off a context summary, and keeps the original session available. Archiving requires an explicit user request.
+The Commander checks the live roster before assigning work. An existing session is compared with its exact model in the pool. If that model is unavailable and its provider has another candidate, the Commander uses native `update_agent` to sync to the first candidate from that provider while preserving context. If the provider has no candidate and the Commander has no reusable session, it creates a replacement using the first model in the pool, hands off a context summary, and keeps the original session available. Archiving requires an explicit user request.
 
 Model updates preserve existing session permission modes. A new agent can inherit an explicitly configured preset mode when the override keeps that preset's provider. Auto and cross-provider overrides and replacement plans leave the new session's mode to Paseo. If Paseo requires an explicit mode to create the replacement, the user chooses it for the target provider.
 

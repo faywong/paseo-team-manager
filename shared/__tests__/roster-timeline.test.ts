@@ -40,9 +40,22 @@ test("extracts MCP structured content with the preferred members and joined Mark
   assert.deepEqual(snapshot, {
     enabled: true, presetId: "fullstack", presetName: "Full Stack", source: "agent-metadata",
     excludedByDirectory: "/excluded", agentListError: null, markdownText: text,
-    members: [{ ...member, responsibilities: "", thinkingOptionId: "", modeId: "", fallbackReason: null, overriddenInSession: true }],
+    members: [{ ...member, responsibilities: "", thinkingOptionId: "", modeId: "", poolModels: [], fallbackReason: null, overriddenInSession: true }],
     agents: [{ ...agent, syncStatus: "update-in-place", syncReason: null, targetProviderModel: "codex/model" }],
   });
+});
+
+test("embedded roster parsing preserves model order and candidate settings across supported envelopes", () => {
+  const poolModels = [
+    { provider: "codex", model: "model", thinkingOptionId: "high", modeId: "", features: {} },
+    { provider: "other", model: "other-model", thinkingOptionId: "", modeId: "plan", features: { trace: false } },
+  ];
+  const members = [{ ...member, poolModels }];
+  for (const output of [
+    { structuredContent: { ...roster, members } },
+    { details: { ...roster, members: undefined, resolvedMembers: members } },
+    { ...roster, members },
+  ]) assert.deepEqual(extractEmbeddedRosterOutput(output).snapshot?.members[0].poolModels, poolModels);
 });
 
 test("supports OMP details and direct snapshot data with name and member fallbacks", () => {

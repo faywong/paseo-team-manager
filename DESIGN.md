@@ -87,23 +87,25 @@
   - 派发前查询 `team_get_roster`。若本指挥已有同角色健康子智能体，先按同步计划处理配置差异，再用 `send_agent_prompt` 复用。
   - 若任务并行且存在文件写冲突，可为子智能体规划清晰的文件边界或按需使用独立 worktree。
 
-### 4.2 默认核心启用成员
+### 4.2 常驻角色（Core）
 
-| 角色 ID | 名称 | 默认启用 | Provider / Model | Thinking | Mode | Features | 职责 |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `backend` | 后端开发 | 是 | `auto`（宿主机自适应） | 宿主机自适应 | 继承默认权限 | 宿主机自适应 | 服务端/daemon/API/数据层/算法逻辑/单元测试 |
-| `frontend` | 前端开发 | 是 | `auto`（宿主机自适应） | 宿主机自适应 | 继承默认权限 | 宿主机自适应 | UI 组件、交互体验、样式主题、跨端响应式适配 |
-| `advisor` | 架构顾问 | 是 | `auto`（优先 Antigravity，其次 Codex） | 优先 `xhigh`，其次 `high`、`medium` | 继承默认权限 | 宿主机自适应 | 只读提供架构方案、技术取舍、根因定位与独立第二意见 |
+| 角色 ID | 名称 | Provider / Model | Thinking | Mode | Features | 职责 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `backend` | 后端开发 | `auto`（宿主机自适应） | 宿主机自适应 | 继承默认权限 | 宿主机自适应 | 服务端/daemon/API/数据层/算法逻辑/单元测试 |
+| `frontend` | 前端开发 | `auto`（宿主机自适应） | 宿主机自适应 | 继承默认权限 | 宿主机自适应 | UI 组件、交互体验、样式主题、跨端响应式适配 |
+| `advisor` | 架构顾问 | `auto`，首选 `antigravity/gemini-4-carbon`，候选 `codex/auto/gpt-6.2-astra` | Carbon `high`，Astra `xhigh` | 继承默认权限 | Astra 在支持时使用 `service_tier: "default"` | 只读提供架构方案、技术取舍、根因定位与独立第二意见 |
 
-架构顾问的角色指令要求独立分析、给出推荐和风险依据，全程只读。自动匹配优先选择 Antigravity 原生 Gemini 的 `gemini-4-neon`、`gemini-4-carbon`，其次尝试 Codex 的 `auto/gpt-6.2-sol` 或符合条件的宿主机默认模型，再尝试 Claude 或其他就绪提供方。`architect`、`consultant`、`second-opinion` 共用这组匹配偏好。
+架构顾问独立分析并提供推荐与风险依据，全程只读。默认模型池按宿主机实际就绪模型保留上述顺位。两个目标均不可用时，按 Antigravity、Codex、Claude 及其他就绪提供方的顺序匹配常规模型，解析状态仍为 `auto-matched`。`architect`、`consultant`、`second-opinion` 共用顾问匹配偏好。
 
-### 4.3 内置可选扩展成员（预设中预置，可一键开关）
+### 4.3 按需角色（On-demand）
 
-| 角色 ID | 名称 | 默认启用 | 推荐 Provider / Model | Thinking | Mode | Features | 定位 |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `reviewer` | 代码审查官 | 否（按需开启） | `auto`（宿主机自适应） | 宿主机自适应 | 继承默认权限 | 宿主机自适应 | 深度 Code Review、架构风险/边界条件/安全审计，只审查提意见不改代码 |
-| `qa` | 测试与验收 | 否（按需开启） | `auto`（宿主机自适应） | 宿主机自适应 | 继承默认权限 | 宿主机自适应 | 编写单元/集成/E2E 测试、复现 Bug、跑回归验证 |
-| `explorer` | 代码库侦察员 | 否（按需开启） | `auto`（宿主机自适应） | 宿主机自适应 | 继承默认权限 | 宿主机自适应 | 极速代码库检索、依赖梳理、日志定位、文档整理，节省主指挥上下文 |
+| 角色 ID | 名称 | Provider / Model | Thinking | Mode | Features | 定位 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `reviewer` | 代码审查官 | `auto`（宿主机自适应） | 宿主机自适应 | 继承默认权限 | 宿主机自适应 | 深度 Code Review、架构风险/边界条件/安全审计，只读审查 |
+| `qa` | 测试与验收 | `auto`（宿主机自适应） | 宿主机自适应 | 继承默认权限 | 宿主机自适应 | 编写单元/集成/E2E 测试、复现 Bug、跑回归验证 |
+| `explorer` | 代码库侦察员 | `auto`（宿主机自适应） | 宿主机自适应 | 继承默认权限 | 宿主机自适应 | 代码库检索、依赖梳理、日志定位、文档整理 |
+
+预设用 `enabled` 区分常驻与按需角色。指挥按任务或用户要求调用按需角色。
 
 ---
 
@@ -112,9 +114,10 @@
 ### 5.1 共享契约（`shared/`）
 
 - `shared/settings.ts`：
-  - 使用 `defineSettings`（`scope: "host"`, `version: 3`）和 Zod schema 定义持久化配置。
+  - 使用 `defineSettings`（`scope: "host"`, `version: 4`）和 Zod schema 定义持久化配置。
     - v1 先执行既有的高成本模型迁移，替换为 `auto/gpt-6.2-sol`。
     - v2 → v3 仅在已保存的 `default-fullstack` 缺少 `advisor` 时补齐角色，优先插在 `frontend` 后，无 `frontend` 时追加到末尾。已有顾问、其他成员配置和自定义预设均保留。
+    - v3 → v4 只为缺少 `additionalModels` 的成员补 `[]`。单模型成员沿用 v3 指纹的序列化与哈希格式。
     - `enabled`: 全局是否启用团队指挥模式（默认 `true`）
     - `autoApplyToNewTopLevelAgents`: 是否对新开的顶层会话自动注入（默认 `true`）
     - `excludedDirectories`: 排除目录列表（如 `~/Downloads` 默认可配置跳过，避免闲聊目录也被当成开发项目，默认可留空或提供快捷排除提示，按设置开关决定）
@@ -123,9 +126,9 @@
       - `id`, `name`, `description`
       - `commanderNoDirectEdit`: boolean（默认 `true`，指挥不直接改代码）
       - `commanderExtraInstructions`: string（自定义补充指挥规范）
-      - `members`: 成员配置数组（`id`, `roleId`, `name`, `enabled`, `provider`, `model`, `thinkingOptionId`, `modeId`, `features`, `responsibilities`, `rolePrompt`）
+      - `members` 每项以 `provider` 和 `model` 保存首选，以 `additionalModels` 保存最多五个有序候选。每项各自保存 `thinkingOptionId`、`modeId` 和 `features`。同一角色内提供方与模型的组合唯一，提供方大小写等价。`auto` 角色的手动候选数组为空。
     - `workspaceOverrides`: `Record<string, { enabled?: boolean; presetId?: string }>`（按项目/工作区路径或 ID 覆盖默认行为）
-    - 内置成员使用 `provider: "auto"` 和空模型字段。服务端从宿主机实时目录解析提供方、模型、思考等级与支持的提供方选项。自动匹配和跨提供方回退均省略会话权限模式，继承 Paseo 默认权限。插件仅在用户为实际使用的提供方显式选择权限模式时应用预设值。
+    - 内置成员使用 `provider: "auto"` 和空模型字段。服务端解析提供方、模型、思考等级和特性。自动匹配和回退沿用 Paseo 默认权限。就绪的显式配置项可以使用该提供方支持的已选模式。
   - 常量定义：
     - `METADATA_KEYS`:
       - `teamEnabled`: `"paseo-team-manager.enabled"`（`boolean`，单会话显式覆盖）
@@ -140,9 +143,10 @@
     - `getProviderCatalogRpc`：读取当前 host 可用 providers / models / modes / features，供设置页下拉选择，避免手写 model ID。
     - `getWorkspaceTeamStateRpc`：查询指定工作区的有效预设、当前指挥会话的覆盖以及现有团队子智能体的同步状态。
     - `previewCommanderPromptRpc`：实时预览当前配置会注入给指挥的完整系统指令，方便用户调试。
+    - `ResolvedModelSpec` 统一描述解析后的池成员。工作区状态、预览、实时名册和名册快照中的 `poolModels` 以当前首选为第一项。旧负载缺少该字段时解析为 `[]`。
 - `shared/prompt-builder.ts`：
   - 纯函数，生成：
-    - 指挥 `appendSystemPrompt`（结构化 Markdown：身份定位、核心纪律、当前启用团队名册、标准 `create_agent` 参数速查、复用与协作规则）。
+    - 指挥 `appendSystemPrompt` 包含工作纪律、常驻与按需角色，以及常驻角色的 `create_agent` 首选参数和紧凑候选列表。
     - 子智能体角色 `appendSystemPrompt`（角色定位、负责范围、与指挥汇报格式）。
   - 附完整单元测试。
 
@@ -150,9 +154,9 @@
 
 - `server.registerSettings(teamSettings)` 订阅并缓存最新配置。
 - `server/provider-catalog-cache.ts` 维护宿主机 Provider 目录的轻量内存缓存，首次使用最多等待 2 秒，Provider 目录变化时通过 `paseo.providers.subscribe` 失效并刷新。
-- `shared/catalog-defaults.ts` 根据角色偏好解析 `auto` 成员。解析会跳过高成本模型和 Antigravity 中的非 Gemini 模型，只有宿主机确实没有其他模型时才使用高成本候选，并为无法解析的角色保留清晰回退状态。
+- `shared/catalog-defaults.ts` 按顺位解析自动或手动模型池。自动常规选型排除 Astra 和 Fable，仅顾问显式点名的 Astra 可进入其自动池。手动首选不可用时保留其他可用候选并维持 `explicit` 状态。目录为空时保留手动配置。
 - `server.addHook("agent.create.before", ...)`:
-  - 仅当全局团队开关和当前目录或工作区均处于启用范围，且新创建会话显式携带 `paseo-team-manager.role` metadata 时，补齐/规范化关键默认参数（如 Codex `service_tier`、`modeId`、`thinkingOptionId`），不从标题推断角色，也不破坏显式覆盖。
+  - 团队策略生效且新会话显式携带 `paseo-team-manager.role` metadata 时，优先按提供方及模型匹配池内候选，其次选同提供方的第一项。选中候选只补齐缺省模型字段、思考等级、显式权限模式和特性。
 - `server.addHook("agent.open.before", ...)`:
   - 跳过 `purpose === "history"` 与 `background === true`。
   - 判断是否为子智能体：`Boolean(request.labels["paseo.parent-agent-id"])`。
@@ -165,16 +169,18 @@
 
 #### v0.3.0 子智能体同步
 
-- `in-sync` 表示现有模型、思考等级及可比较的目标特性已经匹配。
+- `in-sync` 表示现有会话与池内对应模型的思考等级及可比较的目标特性一致。
 - `update-in-place` 返回原生 `update_agent` 参数。指挥仅同步有差异的模型、思考等级和特性，保留会话上下文和当前权限模式。
 - `replace-provider` 返回原生 `create_agent` 参数。没有可复用的目标提供方会话时，指挥新建替代会话并交接摘要，保留旧会话。归档须经用户明确要求。
 - `unresolved` 表示当前角色没有可用的目标配置，需要先确认模型再同步。
+- 模型不在池内时，优先向同提供方的首个候选原地同步。跨提供方替代使用池首选，替代参数省略 `modeId`。
 
 更新工具的输入仅允许模型、提供方、思考等级、特性和重置选项。覆盖仍使用基础预设的显式提供方时，新建参数可以继承该提供方的预设模式。覆盖改用其他提供方或 Auto 时，新会话权限由 Paseo 处理。若宿主要求显式权限模式，由用户为目标提供方选择。
 
 #### v0.3.1 设置变更与派发前同步
 
 - 新会话覆盖记录基础成员的模型配置指纹。设置页修改或恢复默认后，当前基础配置指纹与记录不符的覆盖从生效预设中剔除。v0.3.0 中没有指纹的旧覆盖继续有效，直到重置或重新写入。
+- 生效的会话覆盖把该角色锁定为单模型。清除覆盖后恢复完整模型池，候选配置与顺位参与有序模型池的指纹。
 - 指挥每次派发前通过 `team_get_roster` 获取修改后的设置和同步计划。指挥打开或恢复时，钩子以最多 1 秒的预算读取归属该指挥的存活子智能体，并把偏移计划写入当次打开的指令。查询期间若运行时配置再次变化，指挥使用实时名册重新取得计划。
 - Paseo 0.17.1 的 `reload()` 能取消运行轮次。空闲检查和重载之间也可能开始新轮次。静默重载需要宿主提供原子的空闲检查与重载能力，现有会话通过每次派发前的实时查询获取更新。
 

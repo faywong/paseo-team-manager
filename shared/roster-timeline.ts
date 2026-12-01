@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { FeatureValueSchema } from "./settings.ts";
 
 export const ROSTER_TIMELINE_KIND = "team-roster-call";
 export const ROSTER_TIMELINE_VERSION = 1;
@@ -10,6 +11,13 @@ export const EffectiveDecisionSourceSchema = z.enum([
 ]);
 
 export const RosterCallSourceSchema = z.enum(["embedded", "recorded", "live-fallback"]);
+export const ResolvedModelSpecSchema = z.object({
+  provider: z.string(),
+  model: z.string(),
+  thinkingOptionId: z.string().default(""),
+  modeId: z.string().default(""),
+  features: z.record(z.string(), FeatureValueSchema).default({}),
+});
 export const RosterSnapshotMemberSchema = z.object({
   roleId: z.string(),
   name: z.string(),
@@ -22,6 +30,7 @@ export const RosterSnapshotMemberSchema = z.object({
   model: z.string(),
   thinkingOptionId: z.string().default(""),
   modeId: z.string().default(""),
+  poolModels: z.array(ResolvedModelSpecSchema).default([]),
   fallbackReason: z.string().nullable().default(null),
   overriddenInSession: z.boolean().default(false),
 });
@@ -58,10 +67,15 @@ export const RosterTimelineItemDataSchema = z.object({
 });
 
 export type RosterCallSource = z.infer<typeof RosterCallSourceSchema>;
-export type RosterSnapshotMember = z.infer<typeof RosterSnapshotMemberSchema>;
+export type ResolvedModelSpec = z.infer<typeof ResolvedModelSpecSchema>;
+type ParsedRosterSnapshotMember = z.infer<typeof RosterSnapshotMemberSchema>;
+type ParsedRosterSnapshot = z.infer<typeof RosterSnapshotSchema>;
+type ParsedRosterTimelineItemData = z.infer<typeof RosterTimelineItemDataSchema>;
+// Legacy snapshots are accepted at the timeline boundary; parsed snapshots always contain the pool.
+export type RosterSnapshotMember = Omit<ParsedRosterSnapshotMember, "poolModels"> & { poolModels?: ResolvedModelSpec[] };
 export type RosterSnapshotAgent = z.infer<typeof RosterSnapshotAgentSchema>;
-export type RosterSnapshot = z.infer<typeof RosterSnapshotSchema>;
-export type RosterTimelineItemData = z.infer<typeof RosterTimelineItemDataSchema>;
+export type RosterSnapshot = Omit<ParsedRosterSnapshot, "members"> & { members: RosterSnapshotMember[] };
+export type RosterTimelineItemData = Omit<ParsedRosterTimelineItemData, "embeddedSnapshot"> & { embeddedSnapshot: RosterSnapshot | null };
 
 export function isRosterToolName(name: string): boolean {
   const normalized = name.trim().toLowerCase();
@@ -93,7 +107,7 @@ function readContentText(content: unknown): string | null {
   return blocks.length ? blocks.join("\n\n") : null;
 }
 
-export function extractEmbeddedRosterOutput(output: unknown): { snapshot: RosterSnapshot | null; text: string | null } {
+export function extractEmbeddedRosterOutput(output: unknown): { snapshot: ParsedRosterSnapshot | null; text: string | null } {
   const envelope = asRecord(output);
   if (!envelope) return { snapshot: null, text: nonBlankText(output) };
   const text = readContentText(envelope.content) ?? nonBlankText(envelope.text);

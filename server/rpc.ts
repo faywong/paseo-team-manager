@@ -10,7 +10,7 @@ import {
 import { resolvePresetMembers, summarizeResolvedMember } from "../shared/catalog-defaults.ts";
 import { resolveEffectiveTeamConfig } from "../shared/policy.ts";
 import { buildCommanderPrompt, buildSubagentRolePrompt } from "../shared/prompt-builder.ts";
-import { formatToolCallErrorText } from "../shared/roster-timeline.ts";
+import { formatToolCallErrorText, RosterSnapshotSchema } from "../shared/roster-timeline.ts";
 import { FeatureValueSchema, formatProviderModel, METADATA_KEYS, type TeamSettingsValues } from "../shared/settings.ts";
 import type { ProviderCatalogCache } from "./provider-catalog-cache.ts";
 import type { RosterHistory } from "./roster-history.ts";
@@ -166,7 +166,7 @@ export async function handleRosterCallDetail(
   const missing = { found: false, source: null, recordedAt: null, snapshot: null } as const;
   try {
     const match = rosterHistory?.findMatch(agentId, { callId, timestamp });
-    if (match) return { found: true, source: "recorded", ...match, error: null };
+    if (match) return { found: true, source: "recorded", ...match, snapshot: RosterSnapshotSchema.parse(match.snapshot), error: null };
 
     await settings.waitReady();
     const snapshot = await resolveAgentLiveRosterSnapshot(

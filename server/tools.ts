@@ -3,8 +3,8 @@ import { z } from "zod";
 import type { ProviderCatalogEntry, WorkspaceTeamAgent } from "../shared/contracts.ts";
 import { evaluateSubagentSync, resolvePresetMembers, resolveTeamMember, summarizeResolvedMember, type ResolvedTeamMember } from "../shared/catalog-defaults.ts";
 import { isSubagentLabels, normalizeDirectoryPath, resolveEffectiveTeamConfig, resolveSubagentRoleId } from "../shared/policy.ts";
-import { buildMemberCreateAgentParams, type DriftedSubagentPromptItem } from "../shared/prompt-builder.ts";
-import { RosterSnapshotSchema, type RosterSnapshot } from "../shared/roster-timeline.ts";
+import { buildMemberCreateAgentParams, formatModelPoolCandidates, type DriftedSubagentPromptItem } from "../shared/prompt-builder.ts";
+import { RosterSnapshotSchema } from "../shared/roster-timeline.ts";
 import {
   AUTO_PROVIDER, computeMemberConfigFingerprint, FeatureValueSchema, formatProviderModel, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL,
   SessionMemberOverrideSchema, type SessionMemberOverridesMap, type TeamMember, type TeamSettingsValues,
@@ -81,7 +81,12 @@ export function planWorkspaceAgentSync(
   const { roleId, parentAgentId, background, status } = view;
   if (!roleId || parentAgentId !== commanderId || background || status === "closed" || agent.archivedAt) return null;
   const target = resolved.find(({ member }) => member.roleId.toLowerCase() === roleId);
-  return evaluateSubagentSync({ ...view, options: agent.options }, target, presetId);
+  return evaluateSubagentSync({
+    ...view,
+    thinkingOptionId: agent.thinkingOptionId ?? null,
+    effectiveThinkingOptionId: agent.effectiveThinkingOptionId,
+    options: agent.options,
+  }, target, presetId);
 }
 
 async function listTeamAgents(
@@ -183,8 +188,12 @@ async function buildRosterResult(
     `团队模式 ${enabled ? "已开启" : "已关闭"}。`,
     "",
     "### 团队成员",
-    ...members.map(({ name, roleId, enabled: memberEnabled, responsibilities, createAgentParams, status, fallbackReason, overriddenInSession }) =>
-      `- ${name}（\`${roleId}\`，${memberEnabled ? "已启用" : "可选"}，${status}）${overriddenInSession ? " · 当前会话覆盖" : ""}${responsibilities ? ` · ${responsibilities}` : ""}\n  \`${JSON.stringify(createAgentParams)}\`${fallbackReason ? `\n  提示：${fallbackReason}` : ""}`),
+    ...members.flatMap(({ name, roleId, enabled: memberEnabled, responsibilities, createAgentParams, status, fallbackReason, overriddenInSession, poolModels }) => [
+      `- ${name}（\`${roleId}\`，${memberEnabled ? "常驻" : "按需"}，${status}）${overriddenInSession ? " · 当前会话覆盖" : ""}${responsibilities ? ` · ${responsibilities}` : ""}`,
+      `  \`${JSON.stringify(createAgentParams)}\``,
+      ...formatModelPoolCandidates(poolModels).map((line) => `  ${line}`),
+      ...(fallbackReason ? [`  提示：${fallbackReason}`] : []),
+    ]),
     "",
     "### 工作区团队子智能体",
     ...formatTeamAgents(listing),
@@ -203,7 +212,7 @@ export async function resolveAgentLiveRosterSnapshot(
   settings: TeamSettingsValues,
   homeDir: string,
   catalogProviders: readonly ProviderCatalogEntry[] | ((cwd: string) => Promise<readonly ProviderCatalogEntry[]>),
-): Promise<RosterSnapshot | null> {
+) {
   const result = await paseo.agents.ref(agentId).refresh();
   const agent = result?.agent;
   if (!agent) return null;

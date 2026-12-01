@@ -3,6 +3,7 @@ import { test } from "node:test";
 import type { PluginHookRequests } from "@getpaseo/plugin/server";
 import type { ProviderCatalogEntry } from "../../shared/contracts.ts";
 import { resolvePresetMembers } from "../../shared/catalog-defaults.ts";
+import { extractEmbeddedRosterOutput, type RosterSnapshot } from "../../shared/roster-timeline.ts";
 import {
   computeMemberConfigFingerprint, createDefaultPresets, DEFAULT_TEAM_SETTINGS, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL, parseTeamSettings,
 } from "../../shared/settings.ts";
@@ -49,7 +50,7 @@ test("create fills model defaults and role metadata while leaving auto permissio
   assert.deepEqual(request.config, { provider: "codex", cwd, title: "[BACKEND] 新建接口" });
 });
 
-test("create fills an explicit permission mode for its provider and omits it on cross-provider fallback", () => {
+test("create fills an explicit permission mode for a ready model and omits it on fallback", () => {
   const [preset] = createDefaultPresets();
   const backend = { ...preset.members[0], provider: "codex", model: "auto/gpt-6.2-sol", modeId: "full-access" };
   const configured = parseTeamSettings({ presets: [{ ...preset, members: [backend] }] });
@@ -60,7 +61,7 @@ test("create fills an explicit permission mode for its provider and omits it on 
   const updatedCatalog = [{ ...codexCatalog[0], models: [{ ...codexCatalog[0].models[0], id: "gpt-5.4" }] }];
   const sameProvider = applyAgentCreateBefore(request, configured, homeDir, updatedCatalog);
   assert.equal(sameProvider?.config.model, "gpt-5.4");
-  assert.equal(sameProvider?.config.modeId, "full-access");
+  assert.equal(sameProvider?.config.modeId, undefined);
 
   const fallbackCatalog = [{ ...updatedCatalog[0], provider: "opencode" }];
   const fallback = applyAgentCreateBefore({ ...request, config: { provider: "opencode", cwd } }, configured, homeDir, fallbackCatalog);
@@ -69,8 +70,7 @@ test("create fills an explicit permission mode for its provider and omits it on 
 
   const unavailableCatalog = [{ ...codexCatalog[0], enabled: false }];
   const callerFallback = applyAgentCreateBefore({ ...request, config: { provider: "opencode", cwd } }, configured, homeDir, unavailableCatalog);
-  assert.ok(callerFallback);
-  assert.equal(callerFallback.config.modeId, undefined);
+  assert.equal(callerFallback, undefined);
 });
 
 test("create preserves explicit options and chooses the metadata role and preferred preset", () => {
@@ -254,6 +254,66 @@ const syncCatalog: ProviderCatalogEntry[] = [
   },
 ];
 
+test("create matches exact models before provider order and applies only the chosen candidate defaults", () => {
+  const [preset] = createDefaultPresets();
+  const configured = parseTeamSettings({ presets: [{ ...preset, members: [{
+    ...preset.members[0], provider: "codex", model: "auto/gpt-6.2-sol", modeId: "full-access", thinkingOptionId: "xhigh",
+    additionalModels: [
+      { provider: "codex", model: "gpt-5.4", modeId: "auto", thinkingOptionId: "high", features: { trace: true, service_tier: "default" } },
+      { provider: "claude", model: "claude-sonnet", modeId: "bypassPermissions", thinkingOptionId: "high", features: { compact: false } },
+    ],
+  }] }] });
+  const metadata = { [METADATA_KEYS.roleId]: "backend" };
+  const create = (config: PluginHookRequests["agent.create.before"]["config"]) =>
+    applyAgentCreateBefore({ config, metadata }, configured, homeDir, syncCatalog)?.config;
+  const exact = { provider: "CODEX", cwd, model: "gpt-5.4", providerOptions: { trace: false } };
+  assert.deepEqual(create(exact), { ...exact, modeId: "auto", thinkingOptionId: "high", providerOptions: { trace: false, service_tier: "default" } });
+  assert.deepEqual(create({ provider: "codex", cwd }), {
+    provider: "codex", cwd, model: "auto/gpt-6.2-sol", modeId: "full-access", thinkingOptionId: "xhigh",
+  });
+  assert.deepEqual(create({ provider: "Claude", cwd }), {
+    provider: "Claude", cwd, model: "claude-sonnet", modeId: "bypassPermissions", thinkingOptionId: "high", providerOptions: { compact: false },
+  });
+  assert.equal(create({ provider: "another", cwd }), undefined);
+  const overridden = applyAgentCreateBefore({
+    config: { provider: "codex", cwd },
+    metadata: { ...metadata, [METADATA_KEYS.memberOverrides]: { backend: { provider: "claude", model: "claude-sonnet" } } },
+  }, configured, homeDir, syncCatalog);
+  assert.equal(overridden, undefined);
+});
+
+test("roster outputs candidate text and preserves the same pool in tool results and snapshots", async () => {
+  const providers: ProviderCatalogEntry[] = [
+    { ...codexCatalog[0], models: [...codexCatalog[0].models, { ...codexCatalog[0].models[0], id: "auto/gpt-6.2-astra" }] },
+    {
+      ...codexCatalog[0], provider: "antigravity", label: "Antigravity", controls: [],
+      models: [{ id: "gemini-4-carbon", label: "Carbon", thinkingOptions: [{ id: "high", label: "High" }] }],
+    },
+  ];
+  const snapshots: RosterSnapshot[] = [];
+  const rosterTool = createRosterTool(() => settings, homeDir, { ensureFresh: async () => providers }, {
+    record: (_agentId, { snapshot }) => { snapshots.push(snapshot); },
+  });
+  const paseo = { agents: { list: async () => ({ entries: [], pageInfo: { nextCursor: null } }) } } as unknown as PaseoApi;
+  const result = await rosterTool.execute({}, {
+    paseo, signal: new AbortController().signal,
+    agent: { id: "commander", workspaceId, parentAgentId: null, provider: "codex", cwd, title: null, background: false, metadata: {} },
+  });
+  const { members, resolvedMembers } = result.structuredContent as { members: RosterSnapshot["members"]; resolvedMembers: RosterSnapshot["members"] };
+  const pool = [
+    { provider: "antigravity", model: "gemini-4-carbon", thinkingOptionId: "high", modeId: "", features: {} },
+    { provider: "codex", model: "auto/gpt-6.2-astra", thinkingOptionId: "xhigh", modeId: "", features: { service_tier: "default" } },
+  ];
+  assert.deepEqual(members.find(({ roleId }) => roleId === "advisor")?.poolModels, pool);
+  assert.deepEqual(resolvedMembers, members);
+  assert.deepEqual(snapshots[0]?.members.find(({ roleId }) => roleId === "advisor")?.poolModels, pool);
+  assert.deepEqual(extractEmbeddedRosterOutput(result).snapshot, snapshots[0]);
+  assert.match(result.text ?? "", /架构顾问（`advisor`，常驻，auto-matched）/);
+  assert.match(result.text ?? "", /代码审查官（`reviewer`，按需，auto-matched）/);
+  assert.match(result.text ?? "", /- 候选 2：`\{"provider":"codex\/auto\/gpt-6\.2-astra","settings":\{"thinkingOptionId":"xhigh","features":\{"service_tier":"default"\}\}\}`/);
+  assert.doesNotMatch(result.text ?? "", /"modeId"/);
+});
+
 type AgentMetadata = NonNullable<PaseoAgent["metadata"]>;
 type ToolResult = Awaited<ReturnType<ReturnType<typeof createUpdateMemberModelTool>["execute"]>>;
 
@@ -414,7 +474,7 @@ test("cross-provider replacements leave permission unset, while same-provider ov
   const fixture = setupSyncTools(parseTeamSettings({ presets: [preset] }));
   const same = readSyncResult(await fixture.update({ roleId: "backend", provider: "codex", model: "gpt-5.4" }));
   assert.equal(same.resolvedMembers[0].modeId, "full-access");
-  assert.deepEqual(same.affectedAgents[0].updateAgentParams, { agentId: "child", settings: { model: "gpt-5.4" } });
+  assert.deepEqual(same.affectedAgents[0].updateAgentParams, { agentId: "child", settings: { model: "gpt-5.4", thinkingOptionId: null } });
 
   const replacement = await fixture.update({ roleId: "backend", provider: "claude/claude-sonnet", thinkingOptionId: "high" });
   const cross = readSyncResult(replacement);

@@ -31,6 +31,17 @@ export const SessionMemberOverrideSchema = z.object({
 const roleIdSchema = z.string().trim().min(1).max(48).regex(/^[a-z0-9][a-z0-9_-]*$/i);
 export const SessionMemberOverridesMapSchema = z.record(roleIdSchema, SessionMemberOverrideSchema);
 
+export const MemberModelSpecSchema = z.object({
+  provider: z.string().trim().min(1).max(64).refine(
+    (value) => value.toLowerCase() !== AUTO_PROVIDER,
+    { message: "Candidate model provider cannot be auto." },
+  ),
+  model: z.string().trim().min(1).max(128),
+  thinkingOptionId: z.string().trim().max(64).default(""),
+  modeId: z.string().trim().max(64).default(""),
+  features: z.record(z.string(), FeatureValueSchema).default({}),
+});
+
 export const TeamMemberSchema = z.object({
   id: z.string().trim().min(1).max(64),
   roleId: roleIdSchema,
@@ -41,11 +52,24 @@ export const TeamMemberSchema = z.object({
   thinkingOptionId: z.string().trim().max(64).default(""),
   modeId: z.string().trim().max(64).default(""),
   features: z.record(z.string(), FeatureValueSchema).default({}),
+  additionalModels: z.array(MemberModelSpecSchema).max(5).default([]),
   responsibilities: z.string().max(1000).default(""),
   rolePrompt: z.string().max(4000).default(""),
-}).refine((member) => member.provider === AUTO_PROVIDER || member.model.trim().length > 0, {
+}).refine((member) => member.provider.toLowerCase() === AUTO_PROVIDER || member.model.length > 0, {
   message: "Model is required when provider is not auto",
   path: ["model"],
+}).superRefine((member, ctx) => {
+  if (member.provider.toLowerCase() === AUTO_PROVIDER && member.additionalModels.length > 0) {
+    ctx.addIssue({ code: "custom", message: "Auto members cannot specify candidate models.", path: ["additionalModels"] });
+  }
+  const seen = new Set([`${member.provider.toLowerCase()}/${member.model}`]);
+  for (const [index, { provider, model }] of member.additionalModels.entries()) {
+    const key = `${provider.toLowerCase()}/${model}`;
+    if (seen.has(key)) {
+      ctx.addIssue({ code: "custom", message: "Duplicate provider and model in model pool.", path: ["additionalModels", index] });
+    }
+    seen.add(key);
+  }
 });
 export const TeamPresetSchema = z.object({
   id: z.string().trim().min(1).max(64),
@@ -73,7 +97,13 @@ export const teamSettingsSchema = z.object({
 export type FeatureValue = z.infer<typeof FeatureValueSchema>;
 export type SessionMemberOverride = z.infer<typeof SessionMemberOverrideSchema>;
 export type SessionMemberOverridesMap = z.infer<typeof SessionMemberOverridesMapSchema>;
-export type TeamMember = z.infer<typeof TeamMemberSchema>;
+export type MemberModelSpec = z.infer<typeof MemberModelSpecSchema>;
+const autoModelOverride = Symbol("autoModelOverride");
+type ParsedTeamMember = z.infer<typeof TeamMemberSchema>;
+// Existing callers can still construct single-model members before schema parsing.
+export type TeamMember = Omit<ParsedTeamMember, "additionalModels"> & {
+  additionalModels?: MemberModelSpec[];
+};
 export type TeamPreset = z.infer<typeof TeamPresetSchema>;
 export type WorkspaceOverride = z.infer<typeof WorkspaceOverrideSchema>;
 export type TeamSettingsValues = z.infer<typeof teamSettingsSchema>;
@@ -87,16 +117,34 @@ export function normalizeDirectoryPath(input: string, homeDir?: string): string 
   return normalized === "/" ? normalized : normalized.replace(/\/+$/, "");
 }
 
-export function computeMemberConfigFingerprint(
-  member: Pick<TeamMember, "provider" | "model" | "thinkingOptionId" | "modeId" | "features">,
-): string {
+export function getMemberModelSpecs(member: TeamMember): MemberModelSpec[] {
+  const { provider, model, thinkingOptionId, modeId, features } = member;
+  if (provider.trim().toLowerCase() === AUTO_PROVIDER) return [];
+  return [{ provider, model, thinkingOptionId, modeId, features }, ...(member.additionalModels ?? [])];
+}
+
+export function hasAutoModelOverride(member: TeamMember): boolean {
+  return Object.hasOwn(member, autoModelOverride);
+}
+
+function normalizeModelSpec(member: MemberModelSpec): MemberModelSpec {
   const provider = member.provider.trim().toLowerCase();
-  const canonical = JSON.stringify({
+  return {
     provider,
     model: provider === AUTO_PROVIDER ? "" : member.model.trim(),
     thinkingOptionId: member.thinkingOptionId.trim(),
     modeId: member.modeId.trim(),
     features: Object.fromEntries(Object.keys(member.features).sort().map((key) => [key, member.features[key]])),
+  };
+}
+
+export function computeMemberConfigFingerprint(
+  member: MemberModelSpec & Pick<TeamMember, "additionalModels">,
+): string {
+  const additionalModels = member.additionalModels ?? [];
+  const canonical = JSON.stringify({
+    ...normalizeModelSpec(member),
+    ...(additionalModels.length > 0 ? { additionalModels: additionalModels.map(normalizeModelSpec) } : {}),
   });
   if (canonical.length <= 512) return canonical;
 
@@ -171,16 +219,20 @@ export function applySessionMemberOverridesToPreset(
       const roleId = member.roleId.toLowerCase();
       if (!Object.hasOwn(overrides, roleId)) return member;
       const override = overrides[roleId];
-      const automatic = override.provider === AUTO_PROVIDER;
+      const automatic = override.provider.trim().toLowerCase() === AUTO_PROVIDER;
       const sameProvider = !automatic && override.provider.trim().toLowerCase() === member.provider.trim().toLowerCase();
-      return {
+      const overridden: ParsedTeamMember = {
         ...member,
-        provider: override.provider,
+        provider: automatic ? AUTO_PROVIDER : override.provider,
         model: automatic ? "" : override.model,
         thinkingOptionId: override.thinkingOptionId ?? (sameProvider ? member.thinkingOptionId : ""),
         modeId: sameProvider ? member.modeId : "",
         features: { ...(override.features ?? (sameProvider ? member.features : {})) },
+        additionalModels: [],
       };
+      // Keep the auto lock local to the effective preset; saved settings and RPC payloads use the regular schema.
+      if (automatic) Object.defineProperty(overridden, autoModelOverride, { value: true });
+      return overridden;
     }),
   };
 }
@@ -289,8 +341,9 @@ function hasRole(member: unknown, roleId: string): boolean {
 }
 
 export function migrateTeamSettings(values: unknown, fromVersion: number): unknown {
-  if (fromVersion >= 3 || !isSettingsRecord(values) || !Array.isArray(values.presets)) return values;
-  const presets = values.presets.map((preset) => {
+  if (fromVersion >= 4 || !isSettingsRecord(values) || !Array.isArray(values.presets)) return values;
+  const originalPresets = values.presets;
+  const presets = originalPresets.map((preset) => {
     if (!isSettingsRecord(preset) || !Array.isArray(preset.members)) return preset;
 
     let members: unknown[] = preset.members;
@@ -300,25 +353,30 @@ export function migrateTeamSettings(values: unknown, fromVersion: number): unkno
         return { ...member, model: "auto/gpt-6.2-sol" };
       });
     }
-    if (preset.id === "default-fullstack" && !members.some((member) => hasRole(member, "advisor"))) {
+    if (fromVersion < 3 && preset.id === "default-fullstack" && !members.some((member) => hasRole(member, "advisor"))) {
       const frontendIndex = members.findIndex((member) => hasRole(member, "frontend"));
       const insertAt = frontendIndex < 0 ? members.length : frontendIndex + 1;
       members = [...members.slice(0, insertAt), createDefaultAdvisorMember(), ...members.slice(insertAt)];
     }
+    if (members.some((member) => isSettingsRecord(member) && !Object.hasOwn(member, "additionalModels"))) {
+      members = members.map((member) => isSettingsRecord(member) && !Object.hasOwn(member, "additionalModels")
+        ? { ...member, additionalModels: [] }
+        : member);
+    }
     return members === preset.members ? preset : { ...preset, members };
   });
-  return { ...values, presets };
+  return presets.every((preset, index) => preset === originalPresets[index]) ? values : { ...values, presets };
 }
 
 export const teamSettings = defineSettings({
   id: SETTINGS_ID,
   scope: "host",
-  version: 3,
+  version: 4,
   schema: teamSettingsSchema,
   migrate: migrateTeamSettings,
 });
 
 export function formatProviderModel(provider: string, model: string): string {
-  if (provider === AUTO_PROVIDER) return AUTO_PROVIDER;
+  if (provider.trim().toLowerCase() === AUTO_PROVIDER) return AUTO_PROVIDER;
   return model ? `${provider}/${model}` : provider;
 }

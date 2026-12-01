@@ -19,14 +19,15 @@ import type {
 } from "../shared/roster-timeline.ts";
 import { formatProviderModel } from "../shared/settings.ts";
 import { messages } from "./messages.ts";
+import { ModelPoolPillsList } from "./model-spec-pills.tsx";
 import {
   describeRosterCardHeaderState,
   formatLocalTimeHms,
-  formatRosterMemberConfig,
   getAgentRuntimeStatusTone,
   getAgentStatusLabelKey,
   getAgentSyncStatusTone,
   getHeaderSummaryTone,
+  getRosterMemberPoolSpecs,
   groupRosterMembers,
   isPendingSyncStatus,
   shouldAutoFetchRosterDetail,
@@ -460,7 +461,7 @@ export function TeamRosterTimelineCard({
   );
 
   const renderMemberCard = (member: RosterSnapshotMember, isOptional: boolean) => {
-    const configSummary = formatRosterMemberConfig(member, locale);
+    const poolSpecs = getRosterMemberPoolSpecs(member);
     const isFallback =
       member.status === "fallback-host" || member.status === "fallback-caller";
 
@@ -475,6 +476,12 @@ export function TeamRosterTimelineCard({
           {member.overriddenInSession
             ? renderPill(
                 t("rosterTimeline.sessionOverrideBadge"),
+                theme.colors.accent,
+              )
+            : null}
+          {poolSpecs.length > 1
+            ? renderPill(
+                t("rosterTimeline.poolCountBadge", { count: poolSpecs.length }),
                 theme.colors.accent,
               )
             : null}
@@ -493,9 +500,23 @@ export function TeamRosterTimelineCard({
                 : null}
         </View>
 
-        <Text style={isOptional ? styles.mutedText : styles.itemMeta}>
-          {configSummary || t("panel.autoUnresolvedHint")}
-        </Text>
+        {poolSpecs.length > 0 ? (
+          <ModelPoolPillsList
+            specs={poolSpecs}
+            theme={theme}
+            compact={layout.compact}
+            locale={locale}
+            primaryLabel={t("settings.members.primaryRankLabel")}
+            candidateLabel={(index) =>
+              t("settings.members.candidateRankLabel", { index })
+            }
+            muted={isOptional}
+          />
+        ) : (
+          <Text style={isOptional ? styles.mutedText : styles.itemMeta}>
+            {t("panel.autoUnresolvedHint")}
+          </Text>
+        )}
 
         {member.fallbackReason ? (
           <Text style={styles.warningText}>{member.fallbackReason}</Text>

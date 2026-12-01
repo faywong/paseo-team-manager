@@ -1,22 +1,44 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { getRosterCallDetailRpc, type RosterCallDetailInput } from "../../shared/contracts.ts";
+import { getRosterCallDetailRpc, previewCommanderPromptRpc, type RosterCallDetailInput } from "../../shared/contracts.ts";
 import { RosterSnapshotSchema } from "../../shared/roster-timeline.ts";
-import { DEFAULT_TEAM_SETTINGS, METADATA_KEYS } from "../../shared/settings.ts";
+import { DEFAULT_TEAM_SETTINGS, getMemberModelSpecs, METADATA_KEYS, TeamPresetSchema } from "../../shared/settings.ts";
 import type { HostPaseoApi } from "../paseo-types.ts";
 import { createRosterHistory } from "../roster-history.ts";
-import { handleRosterCallDetail, registerTeamRpcs } from "../rpc.ts";
+import { handlePreviewCommanderPrompt, handleRosterCallDetail, registerTeamRpcs } from "../rpc.ts";
 
 const homeDir = "/Users/tester";
 const cwd = `${homeDir}/project`;
 const agentId = "commander";
 const recordedAt = "2026-12-01T10:00:00.000Z";
 const savedSnapshot = RosterSnapshotSchema.parse({
-  enabled: true, presetId: "old-settings", presetName: "Old settings", members: [], agents: [],
+  enabled: true, presetId: "old-settings", presetName: "Old settings", agents: [],
+  members: [{
+    roleId: "advisor", name: "Advisor", enabled: true, status: "explicit",
+    configuredProvider: "claude", configuredModel: "claude-sonnet", provider: "claude", model: "claude-sonnet",
+    poolModels: [
+      { provider: "claude", model: "claude-sonnet", thinkingOptionId: "high" },
+      { provider: "codex", model: "gpt-5.4", modeId: "auto", features: { service_tier: "default" } },
+    ],
+  }],
 });
 const settings = { getSettings: () => DEFAULT_TEAM_SETTINGS, waitReady: async () => {} };
 const unusedPaseo = {} as HostPaseoApi;
+
+test("the preview RPC round-trips manual pools and defaults older summaries to an empty array", () => {
+  const [preset] = DEFAULT_TEAM_SETTINGS.presets;
+  const draft = TeamPresetSchema.parse({ ...preset, members: [{
+    ...preset.members[0], provider: "claude", model: "claude-sonnet", thinkingOptionId: "high",
+    additionalModels: [{ provider: "codex", model: "gpt-5.4", modeId: "auto" }],
+  }] });
+  const input = previewCommanderPromptRpc.input.parse({ preset: draft });
+  const output = previewCommanderPromptRpc.output.parse(handlePreviewCommanderPrompt(input, DEFAULT_TEAM_SETTINGS, homeDir));
+  assert.deepEqual(output.resolvedMembers[0].poolModels, getMemberModelSpecs(draft.members[0]));
+  assert.match(output.commanderPrompt, /- 候选 2：`\{"provider":"codex\/gpt-5\.4","settings":\{"modeId":"auto"\}\}`/);
+  const { poolModels: _poolModels, ...legacy } = output.resolvedMembers[0];
+  assert.deepEqual(previewCommanderPromptRpc.output.parse({ ...output, resolvedMembers: [legacy] }).resolvedMembers[0].poolModels, []);
+});
 
 test("the registered RPC returns a recorded snapshot without accessing settings, catalog, or the agent", async () => {
   const history = createRosterHistory();

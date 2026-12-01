@@ -100,11 +100,13 @@ export function resolveEffectiveTeamConfig({
 export function findMemberByRole(
   settings: TeamSettingsValues,
   roleId: string,
-  preferredPresetId?: string | null,
+  preferredPreset?: string | TeamPreset | null,
 ): { preset: TeamPreset; member: TeamMember } | null {
   const role = roleId.trim().toLowerCase();
   const ordered = new Set([
-    settings.presets.find((preset) => preset.id === preferredPresetId),
+    typeof preferredPreset === "string"
+      ? settings.presets.find((preset) => preset.id === preferredPreset)
+      : preferredPreset,
     settings.presets.find((preset) => preset.id === settings.defaultPresetId),
     ...settings.presets,
   ]);

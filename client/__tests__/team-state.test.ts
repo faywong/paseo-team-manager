@@ -9,11 +9,14 @@ import {
   DEFAULT_TEAM_SETTINGS,
   METADATA_KEYS,
   TeamMemberSchema,
+  TeamPresetSchema,
+  type MemberModelSpec,
 } from "../../shared/settings.ts";
 import {
   addExcludedDirectory,
   applyResolvedFallbackToMember,
   buildComposerMetadataPatch,
+  buildModelSpecPills,
   COMPOSER_AUTO_VALUE,
   COMPOSER_OFF_VALUE,
   createNewPreset,
@@ -22,8 +25,10 @@ import {
   deletePreset,
   duplicatePreset,
   encodeComposerTeamValue,
+  findNextCandidateSpec,
   formatMemberSummary,
   formatSessionOverrideTarget,
+  hasDuplicatePoolModel,
   hasExcludedDirectory,
   isValidRoleId,
   localizeModeLabel,
@@ -32,7 +37,9 @@ import {
   lockPresetMembersToHost,
   normalizeExcludedDirectories,
   parseTeamSlashArgs,
+  promotePoolSlotToPrimary,
   removeExcludedDirectory,
+  removePoolSlot,
   removeSessionMemberOverride,
   setAllPresetMembersAuto,
   toggleMemberEnabled,
@@ -513,5 +520,335 @@ describe("brand SVG icon and host auto-match helpers", () => {
 
     const afterAll = removeSessionMemberOverride(afterOne, "frontend");
     assert.equal(afterAll, null);
+  });
+});
+
+describe("semantic model spec pills and model pool helpers", () => {
+  it("builds localized semantic pills with elevated permission mode detection", () => {
+    const zhPills = buildModelSpecPills(
+      {
+        provider: "codex",
+        model: "auto/gpt-6.2-sol",
+        thinkingOptionId: "xhigh",
+        modeId: "full-access",
+        features: { service_tier: "default", plan_mode: false },
+      },
+      "zh-CN",
+    );
+    assert.deepEqual(zhPills, [
+      { key: "model", kind: "model", label: "codex/auto/gpt-6.2-sol" },
+      { key: "thinking:xhigh", kind: "thinking", label: "极高" },
+      { key: "mode:full-access", kind: "mode", label: "完全访问", elevated: true },
+      { key: "feature:plan_mode", kind: "feature", label: "计划模式=关" },
+      { key: "feature:service_tier", kind: "feature", label: "速度=普通" },
+    ]);
+
+    for (const elevatedMode of ["full-access", "bypassPermissions", "yolo"]) {
+      const pills = buildModelSpecPills(
+        {
+          provider: "codex",
+          model: "gpt-5.4",
+          thinkingOptionId: "",
+          modeId: elevatedMode,
+          features: {},
+        },
+        "en",
+      );
+      const modePill = pills.find((p) => p.kind === "mode");
+      assert.equal(modePill?.elevated, true, `Expected ${elevatedMode} to be elevated`);
+    }
+
+    for (const normalMode of ["auto", "plan", "read-only"]) {
+      const pills = buildModelSpecPills(
+        {
+          provider: "codex",
+          model: "gpt-5.4",
+          thinkingOptionId: "",
+          modeId: normalMode,
+        },
+        "en",
+      );
+      const modePill = pills.find((p) => p.kind === "mode");
+      assert.equal(modePill?.elevated, false, `Expected ${normalMode} not to be elevated`);
+      assert.equal(pills.some((p) => p.kind === "thinking"), false);
+    }
+  });
+
+  it("promotes, removes, and deduplicates model pool slots safely", () => {
+    const slots: MemberModelSpec[] = [
+      {
+        provider: "antigravity",
+        model: "gemini-4-carbon",
+        thinkingOptionId: "high",
+        modeId: "",
+        features: {},
+      },
+      {
+        provider: "codex",
+        model: "auto/gpt-6.2-sol",
+        thinkingOptionId: "xhigh",
+        modeId: "",
+        features: { service_tier: "default" },
+      },
+      {
+        provider: "claude",
+        model: "claude-sonnet",
+        thinkingOptionId: "medium",
+        modeId: "plan",
+        features: {},
+      },
+    ];
+
+    const promoted = promotePoolSlotToPrimary(slots, 2);
+    assert.deepEqual(
+      promoted.map((s) => `${s.provider}/${s.model}`),
+      [
+        "claude/claude-sonnet",
+        "antigravity/gemini-4-carbon",
+        "codex/auto/gpt-6.2-sol",
+      ],
+    );
+
+    const removedPrimary = removePoolSlot(slots, 0);
+    assert.deepEqual(
+      removedPrimary.map((s) => `${s.provider}/${s.model}`),
+      ["codex/auto/gpt-6.2-sol", "claude/claude-sonnet"],
+    );
+
+    const single = removePoolSlot([slots[0]], 0);
+    assert.equal(single.length, 1);
+
+    assert.equal(hasDuplicatePoolModel(slots), false);
+    assert.equal(
+      hasDuplicatePoolModel([
+        slots[0],
+        { provider: "ANTIGRAVITY", model: "gemini-4-carbon" },
+      ]),
+      true,
+    );
+    assert.equal(
+      hasDuplicatePoolModel([
+        slots[0],
+        { provider: "codex", model: "" },
+        { provider: "codex", model: "" },
+      ]),
+      false,
+    );
+  });
+
+  it("suggests next candidate model preferring unused ready provider, avoiding high-cost models, and keeping modeId empty", () => {
+    const catalog: ProviderCatalogEntry[] = [
+      {
+        provider: "codex",
+        label: "Codex",
+        enabled: true,
+        status: "ready",
+        defaultModeId: "full-access",
+        modes: [{ id: "full-access", label: "Full Access" }],
+        models: [
+          {
+            id: "auto/gpt-6.2-astra",
+            label: "Astra",
+            isDefault: true,
+            thinkingOptions: [{ id: "xhigh", label: "Extra High" }],
+          },
+          {
+            id: "auto/gpt-6.2-sol",
+            label: "Sol",
+            thinkingOptions: [
+              { id: "high", label: "High" },
+              { id: "xhigh", label: "Extra High" },
+            ],
+          },
+          {
+            id: "auto/gpt-6.1-terra",
+            label: "Terra",
+            defaultThinkingOptionId: "high",
+            thinkingOptions: [{ id: "high", label: "High" }],
+          },
+        ],
+        controls: [
+          {
+            type: "select",
+            key: "service_tier",
+            label: "Speed",
+            defaultValue: "default",
+            choices: [{ value: "default", label: "Normal" }],
+          },
+        ],
+      },
+      {
+        provider: "antigravity",
+        label: "Antigravity",
+        enabled: true,
+        status: "ready",
+        defaultModeId: "full-access",
+        modes: [{ id: "full-access", label: "Full Access" }],
+        models: [
+          {
+            id: "gemini-4-carbon",
+            label: "Carbon",
+            isDefault: true,
+            defaultThinkingOptionId: "high",
+            thinkingOptions: [{ id: "high", label: "High" }],
+          },
+        ],
+        controls: [],
+      },
+      {
+        provider: "claude",
+        label: "Claude",
+        enabled: true,
+        status: "unavailable",
+        defaultModeId: null,
+        modes: [],
+        models: [{ id: "claude-sonnet", label: "Sonnet", thinkingOptions: [] }],
+        controls: [],
+      },
+    ];
+
+    // Prefers unused ready provider (antigravity) over already-used codex
+    const firstCandidate = findNextCandidateSpec(catalog, [
+      { provider: "codex", model: "auto/gpt-6.2-sol" },
+    ]);
+    assert.deepEqual(firstCandidate, {
+      provider: "antigravity",
+      model: "gemini-4-carbon",
+      thinkingOptionId: "high",
+      modeId: "",
+      features: {},
+    });
+
+    // Once both ready providers are in pool, picks next affordable model on codex (skipping high-cost astra)
+    const secondCandidate = findNextCandidateSpec(catalog, [
+      { provider: "codex", model: "auto/gpt-6.2-sol" },
+      { provider: "antigravity", model: "gemini-4-carbon" },
+    ]);
+    assert.deepEqual(secondCandidate, {
+      provider: "codex",
+      model: "auto/gpt-6.1-terra",
+      thinkingOptionId: "high",
+      modeId: "",
+      features: { service_tier: "default" },
+    });
+
+    // When only high-cost models remain unused, returns null
+    const exhausted = findNextCandidateSpec(catalog, [
+      { provider: "codex", model: "auto/gpt-6.2-sol" },
+      { provider: "codex", model: "auto/gpt-6.1-terra" },
+      { provider: "antigravity", model: "gemini-4-carbon" },
+    ]);
+    assert.equal(exhausted, null);
+  });
+
+  it("locks advisor dual-model pool to host defaults and clears additionalModels when resetting all to auto", () => {
+    const dualPoolCatalog: ProviderCatalogEntry[] = [
+      {
+        provider: "antigravity",
+        label: "Antigravity",
+        enabled: true,
+        status: "ready",
+        defaultModeId: "full-access",
+        modes: [{ id: "full-access", label: "Full Access" }],
+        models: [
+          {
+            id: "gemini-4-carbon",
+            label: "Gemini 4 Carbon",
+            defaultThinkingOptionId: "high",
+            thinkingOptions: [
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High" },
+            ],
+          },
+          {
+            id: "gemini-4-neon",
+            label: "Gemini 4 Neon",
+            isDefault: true,
+            defaultThinkingOptionId: "high",
+            thinkingOptions: [{ id: "high", label: "High" }],
+          },
+        ],
+        controls: [],
+      },
+      {
+        provider: "codex",
+        label: "Codex",
+        enabled: true,
+        status: "ready",
+        defaultModeId: "auto",
+        modes: [{ id: "auto", label: "Auto" }],
+        models: [
+          {
+            id: "auto/gpt-6.2-sol",
+            label: "GPT-6.2 Sol",
+            isDefault: true,
+            thinkingOptions: [
+              { id: "high", label: "High" },
+              { id: "xhigh", label: "Extra High" },
+            ],
+          },
+          {
+            id: "auto/gpt-6.2-astra",
+            label: "GPT-6.2 Astra",
+            thinkingOptions: [
+              { id: "high", label: "High" },
+              { id: "xhigh", label: "Extra High" },
+            ],
+          },
+        ],
+        controls: [
+          {
+            type: "select",
+            key: "service_tier",
+            label: "Speed",
+            defaultValue: "default",
+            choices: [{ value: "default", label: "Normal" }],
+          },
+        ],
+      },
+    ];
+
+    const defaultPreset = DEFAULT_TEAM_SETTINGS.presets[0];
+    const { preset: locked, lockedCount } = lockPresetMembersToHost(
+      defaultPreset,
+      dualPoolCatalog,
+    );
+    assert.equal(lockedCount, 6);
+    assert.equal(TeamPresetSchema.safeParse(locked).success, true);
+
+    const lockedAdvisor = locked.members.find((m) => m.roleId === "advisor");
+    assert.ok(lockedAdvisor);
+    assert.equal(lockedAdvisor.provider, "antigravity");
+    assert.equal(lockedAdvisor.model, "gemini-4-carbon");
+    assert.equal(lockedAdvisor.thinkingOptionId, "high");
+    assert.equal(lockedAdvisor.modeId, "");
+    assert.deepEqual(lockedAdvisor.additionalModels, [
+      {
+        provider: "codex",
+        model: "auto/gpt-6.2-astra",
+        thinkingOptionId: "xhigh",
+        modeId: "",
+        features: { service_tier: "default" },
+      },
+    ]);
+
+    // Duplicating a preset with a multi-model pool deep-copies candidate features
+    const duplicated = duplicatePreset([locked], locked.id, "Copy");
+    assert.ok(duplicated);
+    const dupAdvisor = duplicated.created.members.find((m) => m.roleId === "advisor");
+    assert.deepEqual(dupAdvisor?.additionalModels, lockedAdvisor.additionalModels);
+    assert.notEqual(
+      dupAdvisor?.additionalModels?.[0]?.features,
+      lockedAdvisor.additionalModels?.[0]?.features,
+    );
+
+    // Resetting all members to auto MUST clear additionalModels to pass v4 schema validation
+    const allAuto = setAllPresetMembersAuto(locked);
+    const parsedAllAuto = TeamPresetSchema.safeParse(allAuto);
+    assert.equal(parsedAllAuto.success, true);
+    for (const member of allAuto.members) {
+      assert.equal(member.provider, AUTO_PROVIDER);
+      assert.deepEqual(member.additionalModels, []);
+    }
   });
 });

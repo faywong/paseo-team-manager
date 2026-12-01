@@ -36,6 +36,7 @@ import { buildCommanderPrompt } from "../shared/prompt-builder.ts";
 import {
   AUTO_PROVIDER,
   formatProviderModel,
+  getMemberModelSpecs,
   teamSettings,
   type TeamMember,
   type TeamPreset,
@@ -43,6 +44,7 @@ import {
 } from "../shared/settings.ts";
 import { MemberEditorModal } from "./member-editor-modal.tsx";
 import { messages } from "./messages.ts";
+import { ModelPoolPillsList } from "./model-spec-pills.tsx";
 import { syncSettingsSnapshot } from "./settings-store.ts";
 import {
   addExcludedDirectory,
@@ -93,6 +95,10 @@ function cloneSettingsValues(values: TeamSettingsValues): TeamSettingsValues {
       members: preset.members.map((member) => ({
         ...member,
         features: { ...member.features },
+        additionalModels: (member.additionalModels ?? []).map((spec) => ({
+          ...spec,
+          features: { ...spec.features },
+        })),
       })),
     })),
     workspaceOverrides: { ...values.workspaceOverrides },
@@ -449,7 +455,8 @@ function ReadyTeamSettingsContent({
             member.model !== "" ||
             member.thinkingOptionId !== "" ||
             member.modeId !== "" ||
-            Object.keys(member.features).length > 0,
+            Object.keys(member.features).length > 0 ||
+            (member.additionalModels?.length ?? 0) > 0,
         ),
       ),
     [activePreset],
@@ -1420,6 +1427,13 @@ function ReadyTeamSettingsContent({
               activePreset.members.map((member) => {
                 const resolved = resolvedByMemberId.get(member.id);
                 const isAuto = member.provider === AUTO_PROVIDER;
+                const configuredSpecs = isAuto ? [] : getMemberModelSpecs(member);
+                const effectivePoolSpecs = isAuto
+                  ? resolved?.status === "auto-matched"
+                    ? resolved.resolvedPool
+                    : []
+                  : configuredSpecs;
+                const poolCount = effectivePoolSpecs.length;
                 return (
                   <View key={member.id} style={styles.memberCard}>
                     <View style={styles.memberHeader}>
@@ -1449,6 +1463,15 @@ function ReadyTeamSettingsContent({
                           <View style={styles.accentBadge}>
                             <Text style={styles.accentBadgeText}>
                               {t("settings.members.autoBadge")}
+                            </Text>
+                          </View>
+                        ) : null}
+                        {poolCount >= 2 ? (
+                          <View style={styles.accentBadge}>
+                            <Text style={styles.accentBadgeText}>
+                              {t("settings.members.poolCountBadge", {
+                                count: poolCount,
+                              })}
                             </Text>
                           </View>
                         ) : null}
@@ -1525,15 +1548,18 @@ function ReadyTeamSettingsContent({
                     </View>
 
                     {isAuto ? (
-                      resolved?.status === "auto-matched" ? (
-                        <Text style={styles.memberSummary}>
-                          {t("settings.members.autoMatchedSummary", {
-                            summary: formatMemberSummary(
-                              resolved.member,
-                              locale,
-                            ),
-                          })}
-                        </Text>
+                      resolved?.status === "auto-matched" &&
+                      resolved.resolvedPool.length > 0 ? (
+                        <ModelPoolPillsList
+                          specs={resolved.resolvedPool}
+                          theme={theme}
+                          compact={layout.compact}
+                          locale={locale}
+                          primaryLabel={t("settings.members.primaryRankLabel")}
+                          candidateLabel={(index) =>
+                            t("settings.members.candidateRankLabel", { index })
+                          }
+                        />
                       ) : (
                         <Text style={styles.mutedText}>
                           {catalogLoading
@@ -1543,9 +1569,16 @@ function ReadyTeamSettingsContent({
                       )
                     ) : (
                       <>
-                        <Text style={styles.memberSummary}>
-                          {formatMemberSummary(member, locale)}
-                        </Text>
+                        <ModelPoolPillsList
+                          specs={configuredSpecs}
+                          theme={theme}
+                          compact={layout.compact}
+                          locale={locale}
+                          primaryLabel={t("settings.members.primaryRankLabel")}
+                          candidateLabel={(index) =>
+                            t("settings.members.candidateRankLabel", { index })
+                          }
+                        />
                         {resolved?.status === "fallback-host" ? (
                           <Text style={styles.warningText}>
                             {t("settings.members.fallbackHostWarning", {

@@ -1,10 +1,12 @@
 import {
+  isHighCostModelId,
   resolvePresetMembers,
   type ResolvedTeamMember,
 } from "../shared/catalog-defaults.ts";
 import type {
   ProviderCatalogControl,
   ProviderCatalogEntry,
+  ProviderCatalogModel,
 } from "../shared/contracts.ts";
 import { normalizeDirectoryPath } from "../shared/policy.ts";
 import {
@@ -14,6 +16,7 @@ import {
   TeamMemberSchema,
   TeamPresetSchema,
   type FeatureValue,
+  type MemberModelSpec,
   type SessionMemberOverride,
   type SessionMemberOverridesMap,
   type TeamMember,
@@ -237,6 +240,16 @@ export function createNewPreset(
   };
 }
 
+function cloneModelSpec(spec: MemberModelSpec): MemberModelSpec {
+  return {
+    provider: spec.provider,
+    model: spec.model,
+    thinkingOptionId: spec.thinkingOptionId,
+    modeId: spec.modeId,
+    features: { ...spec.features },
+  };
+}
+
 export function duplicatePreset(
   presets: readonly TeamPreset[],
   sourceId: Str,
@@ -255,6 +268,7 @@ export function duplicatePreset(
     members: source.members.map((member) => ({
       ...member,
       features: { ...member.features },
+      additionalModels: (member.additionalModels ?? []).map(cloneModelSpec),
     })),
   });
   return {
@@ -497,29 +511,191 @@ export interface MemberConfigSummaryInput {
   readonly model: Str;
   readonly thinkingOptionId: Str;
   readonly modeId: Str;
-  readonly features: Readonly<Record<Str, FeatureValue>>;
+  readonly features?: Readonly<Record<Str, FeatureValue>>;
+}
+
+export type ModelSpecPillKind = "model" | "thinking" | "mode" | "feature";
+
+export interface ModelSpecPill {
+  readonly key: Str;
+  readonly kind: ModelSpecPillKind;
+  readonly label: Str;
+  readonly elevated?: Bool;
+}
+
+export const MAX_MODEL_POOL_SIZE = 6;
+
+const ELEVATED_MODE_IDS = new Set([
+  "fullaccess",
+  "bypasspermissions",
+  "bypass",
+  "yolo",
+]);
+
+function isElevatedModeId(modeId: Str): Bool {
+  const normalized = modeId.trim().toLowerCase().replace(/[\s_-]+/g, "");
+  return ELEVATED_MODE_IDS.has(normalized);
+}
+
+export function buildModelSpecPills(
+  spec: MemberConfigSummaryInput,
+  locale?: Str,
+): ModelSpecPill[] {
+  const pills: ModelSpecPill[] = [
+    {
+      key: "model",
+      kind: "model",
+      label: formatProviderModel(spec.provider, spec.model),
+    },
+  ];
+  const thinking = spec.thinkingOptionId.trim();
+  if (thinking) {
+    pills.push({
+      key: `thinking:${thinking}`,
+      kind: "thinking",
+      label: localizeThinkingLabel(thinking, thinking, locale),
+    });
+  }
+  const mode = spec.modeId.trim();
+  if (mode) {
+    pills.push({
+      key: `mode:${mode}`,
+      kind: "mode",
+      label: localizeModeLabel(mode, mode, locale),
+      elevated: isElevatedModeId(mode),
+    });
+  }
+  const featureEntries = Object.entries(spec.features ?? {}).sort(([a], [b]) =>
+    a.localeCompare(b),
+  );
+  for (const [key, value] of featureEntries) {
+    pills.push({
+      key: `feature:${key}`,
+      kind: "feature",
+      label: formatLocalizedFeatureEntry(key, value, locale),
+    });
+  }
+  return pills;
+}
+
+export function promotePoolSlotToPrimary(
+  slots: readonly MemberModelSpec[],
+  index: number,
+): MemberModelSpec[] {
+  const cloned = slots.map(cloneModelSpec);
+  if (index <= 0 || index >= cloned.length) return cloned;
+  const target = cloned[index];
+  return [target, ...cloned.slice(0, index), ...cloned.slice(index + 1)];
+}
+
+export function removePoolSlot(
+  slots: readonly MemberModelSpec[],
+  index: number,
+): MemberModelSpec[] {
+  const cloned = slots.map(cloneModelSpec);
+  if (cloned.length <= 1 || index < 0 || index >= cloned.length) return cloned;
+  return [...cloned.slice(0, index), ...cloned.slice(index + 1)];
+}
+
+export function hasDuplicatePoolModel(
+  slots: readonly Pick<MemberModelSpec, "provider" | "model">[],
+): Bool {
+  const seen = new Set<Str>();
+  for (const slot of slots) {
+    const provider = slot.provider.trim().toLowerCase();
+    const model = slot.model.trim();
+    if (!provider || !model) continue;
+    const key = `${provider}/${model}`;
+    if (seen.has(key)) return true;
+    seen.add(key);
+  }
+  return false;
+}
+
+function pickCandidateModelFromEntry(
+  entry: ProviderCatalogEntry,
+  usedPairs: ReadonlySet<Str>,
+): ProviderCatalogModel | null {
+  const providerKey = entry.provider.trim().toLowerCase();
+  const candidates = entry.models.filter(
+    (model) =>
+      model.isSelectable !== false &&
+      !isHighCostModelId(model.id) &&
+      !usedPairs.has(`${providerKey}/${model.id.trim()}`),
+  );
+  if (candidates.length === 0) return null;
+  return candidates.find((model) => model.isDefault) ?? candidates[0];
+}
+
+function buildCandidateSpecFromCatalog(
+  entry: ProviderCatalogEntry,
+  model: ProviderCatalogModel,
+): MemberModelSpec {
+  const providerKey = entry.provider.trim().toLowerCase();
+  const thinkingOptionId =
+    providerKey === "codex" &&
+    model.thinkingOptions.some((opt) => opt.id === "xhigh")
+      ? "xhigh"
+      : (model.defaultThinkingOptionId ??
+          model.thinkingOptions.find((opt) => opt.isDefault)?.id ??
+          "");
+  const supportsDefaultServiceTier = entry.controls.some(
+    (control) =>
+      control.type === "select" &&
+      control.key === "service_tier" &&
+      control.choices.some((choice) => choice.value === "default"),
+  );
+  return {
+    provider: entry.provider,
+    model: model.id,
+    thinkingOptionId,
+    modeId: "",
+    features: supportsDefaultServiceTier ? { service_tier: "default" } : {},
+  };
+}
+
+export function findNextCandidateSpec(
+  providers: readonly ProviderCatalogEntry[],
+  existingSpecs: readonly Pick<MemberModelSpec, "provider" | "model">[],
+): MemberModelSpec | null {
+  const usedProviders = new Set<Str>();
+  const usedPairs = new Set<Str>();
+  for (const spec of existingSpecs) {
+    const provider = spec.provider.trim().toLowerCase();
+    const model = spec.model.trim();
+    if (provider && provider !== AUTO_PROVIDER) {
+      usedProviders.add(provider);
+      if (model) {
+        usedPairs.add(`${provider}/${model}`);
+      }
+    }
+  }
+
+  const readyProviders = providers.filter(
+    (entry) => entry.enabled && entry.status === "ready",
+  );
+
+  for (const entry of readyProviders) {
+    if (usedProviders.has(entry.provider.trim().toLowerCase())) continue;
+    const model = pickCandidateModelFromEntry(entry, usedPairs);
+    if (model) return buildCandidateSpecFromCatalog(entry, model);
+  }
+
+  for (const entry of readyProviders) {
+    const model = pickCandidateModelFromEntry(entry, usedPairs);
+    if (model) return buildCandidateSpecFromCatalog(entry, model);
+  }
+
+  return null;
 }
 
 export function formatMemberConfigSummary(
   member: MemberConfigSummaryInput,
   locale?: Str,
 ): Str {
-  const parts: Str[] = [formatProviderModel(member.provider, member.model)];
-  if (member.thinkingOptionId.trim()) {
-    const thinking = member.thinkingOptionId.trim();
-    parts.push(localizeThinkingLabel(thinking, thinking, locale));
-  }
-  if (member.modeId.trim()) {
-    const mode = member.modeId.trim();
-    parts.push(localizeModeLabel(mode, mode, locale));
-  }
-  const featureEntries = Object.entries(member.features).sort(([a], [b]) =>
-    a.localeCompare(b),
-  );
-  for (const [key, value] of featureEntries) {
-    parts.push(formatLocalizedFeatureEntry(key, value, locale));
-  }
-  return parts.join(" · ");
+  return buildModelSpecPills(member, locale)
+    .map((pill) => pill.label)
+    .join(" · ");
 }
 
 export function formatMemberSummary(member: TeamMember, locale?: Str): Str {
@@ -538,6 +714,7 @@ export function lockPresetMembersToHost(
       return {
         ...item.member,
         features: { ...item.member.features },
+        additionalModels: item.member.additionalModels.map(cloneModelSpec),
       };
     }
     return item.configured;
@@ -558,6 +735,7 @@ export function setAllPresetMembersAuto(preset: TeamPreset): TeamPreset {
       thinkingOptionId: "",
       modeId: "",
       features: {},
+      additionalModels: [],
     })),
   };
 }
@@ -573,6 +751,7 @@ export function applyResolvedFallbackToMember(
         ? {
             ...resolved.member,
             features: { ...resolved.member.features },
+            additionalModels: resolved.member.additionalModels.map(cloneModelSpec),
           }
         : member,
     ),

@@ -2,11 +2,12 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import {
   AgentSyncStatusSchema, EffectiveDecisionSourceSchema, MemberResolutionStatusSchema,
-  RosterCallSourceSchema, RosterSnapshotSchema,
+  ResolvedModelSpecSchema, RosterCallSourceSchema, RosterSnapshotSchema,
 } from "./roster-timeline.ts";
 import { FeatureValueSchema, SessionMemberOverridesMapSchema, TeamPresetSchema } from "./settings.ts";
 
-export { AgentSyncStatusSchema, EffectiveDecisionSourceSchema, MemberResolutionStatusSchema };
+export { AgentSyncStatusSchema, EffectiveDecisionSourceSchema, MemberResolutionStatusSchema, ResolvedModelSpecSchema };
+export type { ResolvedModelSpec } from "./roster-timeline.ts";
 
 const providerControlFields = {
   key: z.string(),
@@ -50,6 +51,7 @@ export const ResolvedMemberSummarySchema = z.object({
   thinkingOptionId: z.string(),
   modeId: z.string(),
   features: z.record(z.string(), FeatureValueSchema),
+  poolModels: z.array(ResolvedModelSpecSchema).default([]),
   fallbackReason: z.string().nullable(),
   overriddenInSession: z.boolean().default(false),
 });

@@ -19,7 +19,7 @@ test("the commander receives both kinds of ready sync plans without permission c
     return { ...agent, ...plan, syncStatus: plan.syncStatus };
   });
   const prompt = buildCommanderPrompt({ preset, driftedSubagents });
-  const drift = prompt.split("### 待自动同步的已有子智能体")[1].split("### 可选扩展角色")[0];
+  const drift = prompt.split("### 待自动同步的已有子智能体")[1].split("### 按需角色")[0];
   assert.match(drift, /无需等待用户再交代换模型/);
   assert.match(drift, /当前 `codex\/old-model` · 目标 `codex\/auto\/gpt-6\.2-sol` · `update-in-place`/);
   assert.match(drift, /`update_agent` 参数 `{"agentId":"child-codex","settings":{"model":"auto\/gpt-6\.2-sol"}}`/);
@@ -47,7 +47,11 @@ test("the commander sees the session override and uses live model sync instructi
 
 test("the commander gets copyable native tool parameters for enabled members", () => {
   const [preset] = createDefaultPresets();
-  const resolvedMembers = resolvePresetMembers(preset, catalog).resolved;
+  const [codex, antigravity] = catalog;
+  const resolvedMembers = resolvePresetMembers(preset, [
+    { ...codex, models: [...codex.models, { ...codex.models[0], id: "auto/gpt-6.2-astra", isDefault: false }] },
+    { ...antigravity, models: [...antigravity.models, { ...antigravity.models[0], id: "gemini-4-carbon", isDefault: false }] },
+  ]).resolved;
   const prompt = buildCommanderPrompt({ preset, resolvedMembers, cwd: "/tmp/project", workspaceId: "ws-123" });
   assert.match(prompt, /当前工作区项目指挥（Commander）/);
   assert.match(prompt, /禁止直接修改项目业务源码文件/);
@@ -71,20 +75,38 @@ test("the commander gets copyable native tool parameters for enabled members", (
     title: "[frontend] 任务标题", initialPrompt: "填写任务目标、文件边界、接口契约与验收要求。", notifyOnFinish: true,
   });
   assert.deepEqual(advisor, {
-    provider: "antigravity/gemini-4-neon",
+    provider: "antigravity/gemini-4-carbon",
     settings: { thinkingOptionId: "high" },
     labels: { "paseo-team-manager.role": "advisor", "paseo-team-manager.preset": "default-fullstack" },
     title: "[advisor] 任务标题", initialPrompt: "填写任务目标、文件边界、接口契约与验收要求。", notifyOnFinish: true,
   });
   assert.deepEqual(otherExamples, []);
   assert.doesNotMatch(prompt, /"modeId"/);
-  const optional = prompt.split("### 可选扩展角色")[1];
-  for (const text of ["默认未启用", "reviewer", "qa", "explorer"]) assert.ok(optional.includes(text));
+  assert.match(prompt, /### 常驻团队成员/);
+  const onDemand = prompt.split("### 按需角色")[1];
+  for (const text of ["以下角色默认按需调用，可根据任务需要或用户要求启用。", "reviewer", "qa", "explorer"]) assert.ok(onDemand.includes(text));
+  const advisorText = prompt.split("#### 架构顾问")[1].split("### 按需角色")[0];
+  assert.match(advisorText, /```\n\n候选模型池.*\n- 候选 2：`\{"provider":"codex\/auto\/gpt-6\.2-astra","settings":\{"thinkingOptionId":"xhigh","features":\{"service_tier":"default"\}\}\}`/);
+  assert.equal([...prompt.matchAll(/^- 候选 /gm)].length, 1);
   for (const text of ["create_agent", "send_agent_prompt", "team_get_roster", "Subagents", "worktree", "避免循环轮询"]) {
     assert.ok(prompt.includes(text));
   }
   assert.match(prompt, /provider\/model/);
-  assert.match(prompt, /禁止擅自升级或切换为 `astra`、`fable` 等高成本模型/);
+  assert.match(prompt, /首选或候选模型池内.*严禁擅自选用首选与候选池之外的 `astra`、`fable` 等高成本模型/);
+});
+
+test("candidate lines include only the provider and settings present on that candidate", () => {
+  const [preset] = createDefaultPresets();
+  const member = {
+    ...preset.members[0], provider: "codex", model: "one", modeId: "full-access",
+    additionalModels: [
+      { provider: "claude", model: "two", modeId: "", thinkingOptionId: "", features: {} },
+      { provider: "codex", model: "three", modeId: "plan", thinkingOptionId: "", features: {} },
+    ],
+  };
+  const prompt = buildCommanderPrompt({ preset: { ...preset, members: [member] } });
+  assert.match(prompt, /^- 候选 2：`\{"provider":"claude\/two"\}`$/m);
+  assert.match(prompt, /^- 候选 3：`\{"provider":"codex\/three","settings":\{"modeId":"plan"\}\}`$/m);
 });
 
 test("commander examples carry permission modes only for the explicitly selected provider", () => {
@@ -122,7 +144,7 @@ test("commander can make small changes when configured and receives trimmed extr
   } });
   assert.match(prompt, /可自行处理小型修改/);
   assert.doesNotMatch(prompt, /禁止直接修改/);
-  assert.match(prompt, /当前预设没有已启用成员/);
+  assert.match(prompt, /当前预设没有常驻成员/);
   assert.ok(prompt.endsWith("### 补充指令\n\n使用中文汇报。"));
   assert.doesNotMatch(buildCommanderPrompt({ preset: { ...preset, commanderExtraInstructions: " \n " } }), /补充指令/);
 });

@@ -7,6 +7,7 @@ import {
   isRosterToolName,
   ROSTER_TIMELINE_KIND,
   ROSTER_TIMELINE_VERSION,
+  type ResolvedModelSpec,
   type RosterSnapshot,
   type RosterSnapshotMember,
   type RosterTimelineItemData,
@@ -211,6 +212,30 @@ export function getAgentStatusLabelKey(status: string): AgentStatusLabelKey {
   if (status === "running") return "panel.agentStatuses.running";
   if (status === "error") return "panel.agentStatuses.error";
   return "panel.agentStatuses.closed";
+}
+
+export function getRosterMemberPoolSpecs(
+  member: Pick<
+    RosterSnapshotMember,
+    "provider" | "model" | "thinkingOptionId" | "modeId" | "poolModels"
+  >,
+): ResolvedModelSpec[] {
+  if (member.poolModels && member.poolModels.length > 0) {
+    return member.poolModels;
+  }
+  const provider = member.provider.trim();
+  if (!provider || provider.toLowerCase() === AUTO_PROVIDER) {
+    return [];
+  }
+  return [
+    {
+      provider,
+      model: member.model.trim(),
+      thinkingOptionId: member.thinkingOptionId.trim(),
+      modeId: member.modeId.trim(),
+      features: {},
+    },
+  ];
 }
 
 export function formatRosterMemberConfig(

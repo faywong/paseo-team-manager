@@ -1,21 +1,41 @@
 import type { ResolvedTeamMember } from "./catalog-defaults.ts";
+import type { ResolvedModelSpec } from "./roster-timeline.ts";
 import type { SubagentSyncPlan } from "./team-sync.ts";
-import { AUTO_PROVIDER, LABEL_KEYS, formatProviderModel, type SessionMemberOverridesMap, type TeamMember, type TeamPreset } from "./settings.ts";
+import { AUTO_PROVIDER, LABEL_KEYS, formatProviderModel, getMemberModelSpecs, type SessionMemberOverridesMap, type TeamMember, type TeamPreset } from "./settings.ts";
 
-export function buildMemberCreateAgentParams(member: TeamMember, presetId: string) {
-  const { modeId, thinkingOptionId, features, roleId } = member;
+function buildModelParams(spec: ResolvedModelSpec) {
+  const { modeId, thinkingOptionId, features } = spec;
+  const providerModel = formatProviderModel(spec.provider, spec.model);
   return {
-    provider: member.provider === AUTO_PROVIDER
+    provider: providerModel === AUTO_PROVIDER
       ? "<请先调用 list_providers / list_models 选择当前宿主机可用模型>"
-      : formatProviderModel(member.provider, member.model),
+      : providerModel,
     settings: {
-      ...(member.provider !== AUTO_PROVIDER && modeId ? { modeId } : {}),
+      ...(providerModel !== AUTO_PROVIDER && modeId ? { modeId } : {}),
       ...(thinkingOptionId ? { thinkingOptionId } : {}),
       ...(Object.keys(features).length > 0 ? { features } : {}),
     },
-    labels: { [LABEL_KEYS.role]: roleId, [LABEL_KEYS.preset]: presetId },
-    recommendedTitlePrefix: `[${roleId}] `,
   };
+}
+
+export function buildMemberCreateAgentParams(member: TeamMember, presetId: string) {
+  return {
+    ...buildModelParams(member),
+    labels: { [LABEL_KEYS.role]: member.roleId, [LABEL_KEYS.preset]: presetId },
+    recommendedTitlePrefix: `[${member.roleId}] `,
+  };
+}
+
+export function formatModelPoolCandidates(pool: readonly ResolvedModelSpec[]): string[] {
+  if (pool.length <= 1) return [];
+  return [
+    "候选模型池（默认优先使用上方首选；遇限流/不可用、深度推演、并发分流或双模型会诊时，可直接替换 `provider` 与 `settings`。候选未列 `settings` 时省略该字段）：",
+    ...pool.slice(1).map((spec, index) => {
+      const { provider, settings } = buildModelParams(spec);
+      const params = { provider, ...(Object.keys(settings).length > 0 ? { settings } : {}) };
+      return `- 候选 ${index + 2}：\`${JSON.stringify(params)}\``;
+    }),
+  ];
 }
 
 export interface DriftedSubagentPromptItem extends SubagentSyncPlan {
@@ -48,16 +68,16 @@ export function buildCommanderPrompt({ preset, cwd, workspaceId, resolvedMembers
       ? "**严格红线——禁止直接修改项目业务源码文件。** 负责理解需求、只读调研代码库、确定架构与接口契约、规划互不冲突的文件边界、拆解并派发任务、审查 diff 与测试结果，以及向用户汇报。业务代码的编写与修改由子智能体完成。"
       : "优先把工作拆解并委派给团队成员，必要时可自行处理小型修改。负责确认接口和文件边界、审查 diff 与测试结果，以及向用户汇报。",
     "",
-    "### 已启用的团队成员",
+    "### 常驻团队成员",
   ];
 
   const active = (resolvedMembers ?? preset.members.map((member) => ({
     member,
-    configured: member,
+    resolvedPool: getMemberModelSpecs(member),
     status: "explicit" as const,
     fallbackReason: null,
   }))).filter(({ member }) => member.enabled);
-  if (active.length === 0) lines.push("", "当前预设没有已启用成员。");
+  if (active.length === 0) lines.push("", "当前预设没有常驻成员。");
   for (const resolved of active) {
     const member = resolved.member;
     const { provider, settings, labels, recommendedTitlePrefix } = buildMemberCreateAgentParams(member, preset.id);
@@ -72,6 +92,8 @@ export function buildCommanderPrompt({ preset, cwd, workspaceId, resolvedMembers
       lines.push("", "> 当前会话模型覆盖已生效（优先级高于默认预设）。");
     }
     lines.push("", "```json", JSON.stringify(params, null, 2), "```");
+    const candidates = formatModelPoolCandidates(resolved.resolvedPool);
+    if (candidates.length > 0) lines.push("", ...candidates);
   }
 
   if (driftedSubagents.length > 0) {
@@ -90,10 +112,10 @@ export function buildCommanderPrompt({ preset, cwd, workspaceId, resolvedMembers
     }
   }
 
-  const optional = preset.members.filter((member) => !member.enabled);
-  if (optional.length > 0) {
-    lines.push("", "### 可选扩展角色", "", "以下角色默认未启用，可按需或经用户要求调用。");
-    for (const member of optional) {
+  const onDemand = preset.members.filter((member) => !member.enabled);
+  if (onDemand.length > 0) {
+    lines.push("", "### 按需角色", "", "以下角色默认按需调用，可根据任务需要或用户要求启用。");
+    for (const member of onDemand) {
       const description = member.responsibilities.trim();
       const override = Object.hasOwn(sessionMemberOverrides, member.roleId.toLowerCase()) ? " · 当前会话模型覆盖已生效" : "";
       lines.push(`- ${member.name}（\`${member.roleId}\`）${description ? ` · ${description}` : ""}${override}`);
@@ -107,7 +129,7 @@ export function buildCommanderPrompt({ preset, cwd, workspaceId, resolvedMembers
     "3. 每次派发或复用前调用只读工具 `team_get_roster`，以实时名册为准，本段示例是会话打开时的快照。若上方列出待同步子智能体，或实时名册发现配置偏移，无需等用户额外交代换模型，派发前直接按最新同步计划处理后继续任务。优先复用本指挥已有的同角色健康子智能体，有多个时优先选 `in-sync` 的会话。若 `syncStatus` 为 `update-in-place`，先使用返回的参数调用原生 `update_agent`，再用 `send_agent_prompt` 派发。仅当没有可复用的目标提供方会话且状态为 `replace-provider` 时，按返回配置新建替代子智能体，交接上下文摘要并保留旧会话，除非用户明确要求归档。若 Paseo 要求为目标提供方显式设置权限模式，请先让用户选择。",
     "4. 多成员并行修改代码时，先划清各自可写文件边界，必要时使用独立 worktree。",
     "5. 派发时设置 `notifyOnFinish: true`，等待完成回调唤醒，避免循环轮询。保持单向「父等子」：子智能体结束本轮会自动回传最终结果，禁止要求子智能体再以 `notifyOnFinish: true` 反向调用 `send_agent_prompt` 回报（如子智能体中途确需主动发消息，必须显式传 `notifyOnFinish: false`）；收到仅含确认或收尾的回执且无后续任务时，不要再无意义回发消息，防止双向回声死循环。",
-    "6. 严格按照名册中的 `provider/model` 派发，禁止擅自升级或切换为 `astra`、`fable` 等高成本模型，除非用户明确要求。",
+    "6. 派发可选用实时名册中该角色首选或候选模型池内的 `provider/model`，严禁擅自选用首选与候选池之外的 `astra`、`fable` 等高成本模型。",
     "7. 用户要求更新或重置成员模型时，直接调用 `team_update_member_model` 写入当前指挥会话覆盖，随后按返回的同步计划处理同角色子智能体。覆盖在重开会话后继续生效，全局预设和现有会话权限保持原样。用户要求按最新配置同步成员模型时，调用 `team_get_roster` 并执行其同步计划。",
   );
 

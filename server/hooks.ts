@@ -20,24 +20,27 @@ export function applyAgentCreateBefore(
 
   const effective = resolveEffectiveTeamConfig({ settings, cwd: config.cwd, metadata, homeDir });
   if (!effective.enabled) return;
-  const match = findMemberByRole(settings, roleId, effective.presetId);
+  const match = findMemberByRole(settings, roleId, effective.preset);
   if (!match) return;
   const resolved = resolveTeamMember(match.member, catalogProviders, config.provider);
-  if (config.provider !== resolved.member.provider) return;
+  const provider = config.provider.trim().toLowerCase();
+  const providerPool = resolved.resolvedPool.filter((spec) => spec.provider.trim().toLowerCase() === provider);
+  const model = config.model?.trim();
+  const candidate = (model ? providerPool.find((spec) => spec.model === model) : undefined) ?? providerPool[0];
+  if (!candidate) return;
 
-  const { member } = resolved;
-  const { preset } = match;
+  const { member, preset } = match;
   const providerOptions = config.providerOptions ?? {};
-  const missingFeatures = Object.entries(member.features).filter(([key]) =>
+  const missingFeatures = Object.entries(candidate.features).filter(([key]) =>
     !Object.prototype.hasOwnProperty.call(providerOptions, key) || providerOptions[key] === undefined,
   );
   return {
     ...request,
     config: {
       ...config,
-      ...(config.model === undefined && member.model ? { model: member.model } : {}),
-      ...(config.modeId === undefined && member.modeId ? { modeId: member.modeId } : {}),
-      ...(config.thinkingOptionId === undefined && member.thinkingOptionId ? { thinkingOptionId: member.thinkingOptionId } : {}),
+      ...(!model && candidate.model ? { model: candidate.model } : {}),
+      ...(config.modeId === undefined && candidate.modeId ? { modeId: candidate.modeId } : {}),
+      ...(config.thinkingOptionId === undefined && candidate.thinkingOptionId ? { thinkingOptionId: candidate.thinkingOptionId } : {}),
       ...(missingFeatures.length ? { providerOptions: { ...providerOptions, ...Object.fromEntries(missingFeatures) } } : {}),
     },
     metadata: {

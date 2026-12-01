@@ -20,6 +20,7 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 import {
   getWorkspaceTeamStateRpc,
   type ResolvedMemberSummary,
+  type ResolvedModelSpec,
   type WorkspaceTeamAgent,
   type WorkspaceTeamStateOutput,
 } from "../shared/contracts.ts";
@@ -27,18 +28,19 @@ import { TEAM_MANAGER_ICON } from "../shared/icon.ts";
 import {
   AUTO_PROVIDER,
   formatProviderModel,
+  getMemberModelSpecs,
   METADATA_KEYS,
   type SessionMemberOverridesMap,
+  type TeamMember,
 } from "../shared/settings.ts";
 import { messages } from "./messages.ts";
+import { ModelPoolPillsList } from "./model-spec-pills.tsx";
 import {
   openPluginSettings,
   patchTeamSettings,
   useTeamSettingsStore,
 } from "./settings-store.ts";
 import {
-  formatMemberConfigSummary,
-  formatMemberSummary,
   formatSessionOverrideTarget,
   localizeModeLabel,
   localizeThinkingLabel,
@@ -133,6 +135,30 @@ function getSourceLabelKey(
   if (source === "workspace-override") return "panel.sources.workspace-override";
   if (source === "excluded-directory") return "panel.sources.excluded-directory";
   return "panel.sources.global-default";
+}
+
+function getPanelMemberPoolSpecs(
+  member: TeamMember,
+  resolved: ResolvedMemberSummary | undefined,
+): ResolvedModelSpec[] {
+  if (resolved && resolved.poolModels.length > 0) {
+    return resolved.poolModels;
+  }
+  if (resolved && resolved.provider && resolved.provider !== AUTO_PROVIDER) {
+    return [
+      {
+        provider: resolved.provider,
+        model: resolved.model,
+        thinkingOptionId: resolved.thinkingOptionId,
+        modeId: resolved.modeId,
+        features: resolved.features,
+      },
+    ];
+  }
+  if (member.provider !== AUTO_PROVIDER) {
+    return getMemberModelSpecs(member);
+  }
+  return [];
 }
 
 function sortWorkspaceAgents(
@@ -929,12 +955,7 @@ function TeamPanelView({
               const isFallback =
                 resolved?.status === "fallback-host" ||
                 resolved?.status === "fallback-caller";
-              const summaryText =
-                resolved && resolved.provider !== AUTO_PROVIDER
-                  ? formatMemberConfigSummary(resolved, locale)
-                  : member.provider === AUTO_PROVIDER
-                    ? t("panel.autoUnresolvedHint")
-                    : formatMemberSummary(member, locale);
+              const poolSpecs = getPanelMemberPoolSpecs(member, resolved);
               return (
                 <View key={member.id} style={styles.itemCard}>
                   <View style={styles.itemTitleRow}>
@@ -946,6 +967,15 @@ function TeamPanelView({
                       <View style={[styles.pillBadge, styles.pillAccent]}>
                         <Text style={styles.pillTextAccent}>
                           {t("panel.sessionOverrideBadge")}
+                        </Text>
+                      </View>
+                    ) : null}
+                    {poolSpecs.length >= 2 ? (
+                      <View style={[styles.pillBadge, styles.pillAccent]}>
+                        <Text style={styles.pillTextAccent}>
+                          {t("panel.poolCountBadge", {
+                            count: poolSpecs.length,
+                          })}
                         </Text>
                       </View>
                     ) : null}
@@ -963,7 +993,22 @@ function TeamPanelView({
                       </View>
                     ) : null}
                   </View>
-                  <Text style={styles.infoLine}>{summaryText}</Text>
+                  {poolSpecs.length > 0 ? (
+                    <ModelPoolPillsList
+                      specs={poolSpecs}
+                      theme={theme}
+                      compact={layout.compact}
+                      locale={locale}
+                      primaryLabel={t("settings.members.primaryRankLabel")}
+                      candidateLabel={(index) =>
+                        t("settings.members.candidateRankLabel", { index })
+                      }
+                    />
+                  ) : (
+                    <Text style={styles.infoLine}>
+                      {t("panel.autoUnresolvedHint")}
+                    </Text>
+                  )}
                   {isFallback && resolved ? (
                     <Text style={styles.warningText}>
                       {t("panel.fallbackHint", {
@@ -998,12 +1043,7 @@ function TeamPanelView({
                 const isFallback =
                   resolved?.status === "fallback-host" ||
                   resolved?.status === "fallback-caller";
-                const summaryText =
-                  resolved && resolved.provider !== AUTO_PROVIDER
-                    ? formatMemberConfigSummary(resolved, locale)
-                    : member.provider === AUTO_PROVIDER
-                      ? t("panel.autoUnresolvedHint")
-                      : formatMemberSummary(member, locale);
+                const poolSpecs = getPanelMemberPoolSpecs(member, resolved);
                 return (
                   <View key={member.id} style={styles.itemCard}>
                     <View style={styles.itemTitleRow}>
@@ -1015,6 +1055,15 @@ function TeamPanelView({
                         <View style={[styles.pillBadge, styles.pillAccent]}>
                           <Text style={styles.pillTextAccent}>
                             {t("panel.sessionOverrideBadge")}
+                          </Text>
+                        </View>
+                      ) : null}
+                      {poolSpecs.length >= 2 ? (
+                        <View style={[styles.pillBadge, styles.pillAccent]}>
+                          <Text style={styles.pillTextAccent}>
+                            {t("panel.poolCountBadge", {
+                              count: poolSpecs.length,
+                            })}
                           </Text>
                         </View>
                       ) : null}
@@ -1032,7 +1081,23 @@ function TeamPanelView({
                         </View>
                       ) : null}
                     </View>
-                    <Text style={styles.mutedText}>{summaryText}</Text>
+                    {poolSpecs.length > 0 ? (
+                      <ModelPoolPillsList
+                        specs={poolSpecs}
+                        theme={theme}
+                        compact={layout.compact}
+                        locale={locale}
+                        primaryLabel={t("settings.members.primaryRankLabel")}
+                        candidateLabel={(index) =>
+                          t("settings.members.candidateRankLabel", { index })
+                        }
+                        muted={true}
+                      />
+                    ) : (
+                      <Text style={styles.mutedText}>
+                        {t("panel.autoUnresolvedHint")}
+                      </Text>
+                    )}
                     {isFallback && resolved ? (
                       <Text style={styles.warningText}>
                         {t("panel.fallbackHint", {

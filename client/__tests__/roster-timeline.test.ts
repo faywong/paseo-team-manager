@@ -16,6 +16,7 @@ import {
   getAgentStatusLabelKey,
   getAgentSyncStatusTone,
   getHeaderSummaryTone,
+  getRosterMemberPoolSpecs,
   groupRosterMembers,
   isPendingSyncStatus,
   shouldAutoFetchRosterDetail,
@@ -458,6 +459,90 @@ describe("status tones, config formatting, timestamps, and auto-fetch guard", ()
         errorText: null,
       }),
       false,
+    );
+  });
+
+  it("extracts multi-model pool specs and falls back cleanly for legacy snapshots without poolModels", () => {
+    const dualPoolMember = makeMember({
+      roleId: "advisor",
+      name: "Architecture Advisor",
+      status: "auto-matched",
+      provider: "antigravity",
+      model: "gemini-4-carbon",
+      thinkingOptionId: "high",
+      modeId: "",
+      poolModels: [
+        {
+          provider: "antigravity",
+          model: "gemini-4-carbon",
+          thinkingOptionId: "high",
+          modeId: "",
+          features: {},
+        },
+        {
+          provider: "codex",
+          model: "auto/gpt-6.2-astra",
+          thinkingOptionId: "xhigh",
+          modeId: "",
+          features: { service_tier: "default" },
+        },
+      ],
+    });
+    assert.deepEqual(getRosterMemberPoolSpecs(dualPoolMember), dualPoolMember.poolModels);
+
+    // Legacy snapshot member omitting poolModels builds 1-item fallback spec
+    const legacyMember = makeMember({
+      provider: "codex",
+      model: "gpt-5.4",
+      thinkingOptionId: "high",
+      modeId: "read-only",
+      poolModels: undefined,
+    });
+    assert.deepEqual(getRosterMemberPoolSpecs(legacyMember), [
+      {
+        provider: "codex",
+        model: "gpt-5.4",
+        thinkingOptionId: "high",
+        modeId: "read-only",
+        features: {},
+      },
+    ]);
+
+    // Unresolved auto member without poolModels returns empty array
+    const unresolvedAuto = makeMember({
+      provider: "auto",
+      model: "",
+      thinkingOptionId: "",
+      modeId: "",
+      poolModels: [],
+    });
+    assert.deepEqual(getRosterMemberPoolSpecs(unresolvedAuto), []);
+
+    // Embedded multi-model snapshot round-trips through transformRosterToolCall
+    const embeddedItem: ToolCallTimelineItem = {
+      type: "tool_call",
+      callId: "call-multi-pool",
+      name: "team_get_roster",
+      status: "completed",
+      error: null,
+      detail: {
+        type: "unknown",
+        input: {},
+        output: {
+          structuredContent: makeSnapshot({ members: [dualPoolMember] }),
+        },
+      },
+    };
+    const transformed = transformRosterToolCall({
+      item: embeddedItem,
+      phase: "complete",
+    });
+    assert.ok(transformed);
+    const parsed = RosterTimelineItemDataSchema.parse(transformed.items[0].data);
+    assert.equal(parsed.embeddedSnapshot?.members[0]?.poolModels.length, 2);
+    assert.deepEqual(
+      parsed.embeddedSnapshot?.members[0]?.poolModels[1],
+      dualPoolMember.poolModels?.[1],
     );
   });
 });
