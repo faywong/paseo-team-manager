@@ -19,7 +19,10 @@ import type {
 } from "../shared/roster-timeline.ts";
 import { formatProviderModel } from "../shared/settings.ts";
 import { messages } from "./messages.ts";
-import { ModelPoolPillsList } from "./model-spec-pills.tsx";
+import {
+  getPoolBadgePalette,
+  ModelPoolPillsList,
+} from "./model-spec-pills.tsx";
 import {
   describeRosterCardHeaderState,
   formatLocalTimeHms,
@@ -454,8 +457,26 @@ export function TeamRosterTimelineCard({
     [theme, layout.compact, layout.platform],
   );
 
-  const renderPill = (label: string, color: string) => (
-    <View style={[styles.pill, { borderColor: color }]}>
+  const poolBadgePalette = useMemo(
+    () => getPoolBadgePalette(theme.colors.surface0),
+    [theme.colors.surface0],
+  );
+
+  const renderPill = (
+    label: string,
+    color: string,
+    backgroundColor?: string,
+    borderColor?: string,
+  ) => (
+    <View
+      style={[
+        styles.pill,
+        {
+          borderColor: borderColor ?? color,
+          ...(backgroundColor ? { backgroundColor } : null),
+        },
+      ]}
+    >
       <Text style={[styles.pillText, { color }]}>{label}</Text>
     </View>
   );
@@ -482,7 +503,9 @@ export function TeamRosterTimelineCard({
           {poolSpecs.length > 1
             ? renderPill(
                 t("rosterTimeline.poolCountBadge", { count: poolSpecs.length }),
-                theme.colors.accent,
+                poolBadgePalette.text,
+                poolBadgePalette.bg,
+                poolBadgePalette.border,
               )
             : null}
           {member.status === "auto-matched"

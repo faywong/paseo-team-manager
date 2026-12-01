@@ -44,7 +44,10 @@ import {
 } from "../shared/settings.ts";
 import { MemberEditorModal } from "./member-editor-modal.tsx";
 import { messages } from "./messages.ts";
-import { ModelPoolPillsList } from "./model-spec-pills.tsx";
+import {
+  getPoolBadgePalette,
+  ModelPoolPillsList,
+} from "./model-spec-pills.tsx";
 import { syncSettingsSnapshot } from "./settings-store.ts";
 import {
   addExcludedDirectory,
@@ -780,6 +783,11 @@ function ReadyTeamSettingsContent({
     [localValues.excludedDirectories, catalog?.homeDir],
   );
 
+  const poolBadgePalette = useMemo(
+    () => getPoolBadgePalette(theme.colors.surface0),
+    [theme.colors.surface0],
+  );
+
   const styles = useMemo(
     () =>
       StyleSheet.create({
@@ -956,6 +964,22 @@ function ReadyTeamSettingsContent({
           fontSize: 11.5,
           fontWeight: "600",
         },
+        poolBadge: {
+          backgroundColor: poolBadgePalette.bg,
+          borderColor: poolBadgePalette.border,
+          borderWidth: 1,
+          borderRadius: 999,
+          paddingHorizontal: 10,
+          paddingVertical: 4,
+          alignSelf: "center",
+          alignItems: "center",
+          justifyContent: "center",
+        },
+        poolBadgeText: {
+          color: poolBadgePalette.text,
+          fontSize: 11.5,
+          fontWeight: "600",
+        },
         mutedBadge: {
           backgroundColor: theme.colors.surface2,
           borderColor: theme.colors.border,
@@ -1055,7 +1079,7 @@ function ReadyTeamSettingsContent({
           padding: layout.compact ? 10 : 12,
         },
       }),
-    [theme, layout.compact],
+    [theme, layout.compact, poolBadgePalette],
   );
 
   const displayedPreview = previewText ?? localFallbackPreview;
@@ -1467,8 +1491,8 @@ function ReadyTeamSettingsContent({
                           </View>
                         ) : null}
                         {poolCount >= 2 ? (
-                          <View style={styles.accentBadge}>
-                            <Text style={styles.accentBadgeText}>
+                          <View style={styles.poolBadge}>
+                            <Text style={styles.poolBadgeText}>
                               {t("settings.members.poolCountBadge", {
                                 count: poolCount,
                               })}

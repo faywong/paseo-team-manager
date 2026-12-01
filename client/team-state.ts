@@ -514,12 +514,22 @@ export interface MemberConfigSummaryInput {
   readonly features?: Readonly<Record<Str, FeatureValue>>;
 }
 
-export type ModelSpecPillKind = "model" | "thinking" | "mode" | "feature";
+export type ModelSpecPillKind =
+  | "provider"
+  | "model"
+  | "thinking"
+  | "mode"
+  | "feature";
+export type ThinkingPillTier = "max" | "high" | "standard";
+export type ModePillTone = "elevated" | "auto" | "safe" | "neutral";
 
 export interface ModelSpecPill {
   readonly key: Str;
   readonly kind: ModelSpecPillKind;
   readonly label: Str;
+  readonly providerKey?: Str;
+  readonly thinkingTier?: ThinkingPillTier;
+  readonly modeTone?: ModePillTone;
   readonly elevated?: Bool;
 }
 
@@ -532,39 +542,160 @@ const ELEVATED_MODE_IDS = new Set([
   "yolo",
 ]);
 
-function isElevatedModeId(modeId: Str): Bool {
+const AUTO_MODE_IDS = new Set([
+  "auto",
+  "acceptedits",
+  "default",
+  "defaultpermissions",
+  "autoreview",
+]);
+
+const SAFE_MODE_IDS = new Set(["plan", "readonly"]);
+
+const MAX_THINKING_IDS = new Set([
+  "xhigh",
+  "extrahigh",
+  "extra",
+  "max",
+  "maximum",
+  "ultra",
+]);
+
+export function resolveProviderBrandKey(provider: Str): Str {
+  const normalized = provider.trim().toLowerCase();
+  if (!normalized) return "";
+  if (
+    normalized === "codex" ||
+    normalized === "openai" ||
+    normalized.includes("codex") ||
+    normalized.includes("openai")
+  ) {
+    return "codex";
+  }
+  if (
+    normalized === "antigravity" ||
+    normalized === "gemini" ||
+    normalized === "google" ||
+    normalized.includes("antigravity") ||
+    normalized.includes("gemini")
+  ) {
+    return "antigravity";
+  }
+  if (
+    normalized === "claude" ||
+    normalized === "anthropic" ||
+    normalized === "cc" ||
+    normalized.includes("claude") ||
+    normalized.includes("anthropic")
+  ) {
+    return "claude";
+  }
+  return normalized;
+}
+
+export function isDarkSurfaceColor(color: Str): Bool {
+  const trimmed = color.trim();
+  if (!trimmed) return false;
+
+  let r: number;
+  let g: number;
+  let b: number;
+
+  if (trimmed.startsWith("#")) {
+    const hex = trimmed.slice(1);
+    if (!/^[0-9a-fA-F]+$/.test(hex)) return false;
+    if (hex.length === 3 || hex.length === 4) {
+      r = Number.parseInt(hex[0] + hex[0], 16);
+      g = Number.parseInt(hex[1] + hex[1], 16);
+      b = Number.parseInt(hex[2] + hex[2], 16);
+    } else if (hex.length === 6 || hex.length === 8) {
+      r = Number.parseInt(hex.slice(0, 2), 16);
+      g = Number.parseInt(hex.slice(2, 4), 16);
+      b = Number.parseInt(hex.slice(4, 6), 16);
+    } else {
+      return false;
+    }
+  } else {
+    const match =
+      /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*(?:\d+(?:\.\d+)?|\.\d+))?\s*\)$/i.exec(
+        trimmed,
+      );
+    if (!match) return false;
+    r = Number.parseInt(match[1], 10);
+    g = Number.parseInt(match[2], 10);
+    b = Number.parseInt(match[3], 10);
+    if (r > 255 || g > 255 || b > 255) return false;
+  }
+
+  const luminance = (r * 299 + g * 587 + b * 114) / 1000;
+  return luminance < 128;
+}
+
+function classifyThinkingTier(thinkingId: Str): ThinkingPillTier {
+  const normalized = thinkingId.trim().toLowerCase().replace(/[\s_-]+/g, "");
+  if (MAX_THINKING_IDS.has(normalized)) return "max";
+  if (normalized === "high") return "high";
+  return "standard";
+}
+
+function classifyModeTone(modeId: Str): ModePillTone {
   const normalized = modeId.trim().toLowerCase().replace(/[\s_-]+/g, "");
-  return ELEVATED_MODE_IDS.has(normalized);
+  if (ELEVATED_MODE_IDS.has(normalized)) return "elevated";
+  if (AUTO_MODE_IDS.has(normalized)) return "auto";
+  if (SAFE_MODE_IDS.has(normalized)) return "safe";
+  return "neutral";
 }
 
 export function buildModelSpecPills(
   spec: MemberConfigSummaryInput,
   locale?: Str,
 ): ModelSpecPill[] {
-  const pills: ModelSpecPill[] = [
-    {
-      key: "model",
+  const pills: ModelSpecPill[] = [];
+  const providerTrimmed = spec.provider.trim();
+  const providerLower = providerTrimmed.toLowerCase();
+  const providerKey = resolveProviderBrandKey(providerTrimmed);
+
+  if (providerTrimmed) {
+    pills.push({
+      key: `provider:${providerLower}`,
+      kind: "provider",
+      label: providerLower,
+      providerKey,
+    });
+  }
+
+  const modelTrimmed = spec.model.trim();
+  if (modelTrimmed && providerLower !== AUTO_PROVIDER) {
+    pills.push({
+      key: `model:${modelTrimmed}`,
       kind: "model",
-      label: formatProviderModel(spec.provider, spec.model),
-    },
-  ];
+      label: modelTrimmed,
+      providerKey,
+    });
+  }
+
   const thinking = spec.thinkingOptionId.trim();
   if (thinking) {
     pills.push({
       key: `thinking:${thinking}`,
       kind: "thinking",
       label: localizeThinkingLabel(thinking, thinking, locale),
+      thinkingTier: classifyThinkingTier(thinking),
     });
   }
+
   const mode = spec.modeId.trim();
   if (mode) {
+    const modeTone = classifyModeTone(mode);
     pills.push({
       key: `mode:${mode}`,
       kind: "mode",
       label: localizeModeLabel(mode, mode, locale),
-      elevated: isElevatedModeId(mode),
+      modeTone,
+      elevated: modeTone === "elevated",
     });
   }
+
   const featureEntries = Object.entries(spec.features ?? {}).sort(([a], [b]) =>
     a.localeCompare(b),
   );
@@ -693,9 +824,12 @@ export function formatMemberConfigSummary(
   member: MemberConfigSummaryInput,
   locale?: Str,
 ): Str {
-  return buildModelSpecPills(member, locale)
-    .map((pill) => pill.label)
-    .join(" · ");
+  const parts: Str[] = [formatProviderModel(member.provider, member.model)];
+  for (const pill of buildModelSpecPills(member, locale)) {
+    if (pill.kind === "provider" || pill.kind === "model") continue;
+    parts.push(pill.label);
+  }
+  return parts.join(" · ");
 }
 
 export function formatMemberSummary(member: TeamMember, locale?: Str): Str {

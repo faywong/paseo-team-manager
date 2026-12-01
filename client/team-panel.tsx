@@ -34,7 +34,10 @@ import {
   type TeamMember,
 } from "../shared/settings.ts";
 import { messages } from "./messages.ts";
-import { ModelPoolPillsList } from "./model-spec-pills.tsx";
+import {
+  getPoolBadgePalette,
+  ModelPoolPillsList,
+} from "./model-spec-pills.tsx";
 import {
   openPluginSettings,
   patchTeamSettings,
@@ -409,6 +412,11 @@ function TeamPanelView({
 
   const isSessionRunning = effectiveAgentStatus === "running";
 
+  const poolBadgePalette = useMemo(
+    () => getPoolBadgePalette(theme.colors.surface0),
+    [theme.colors.surface0],
+  );
+
   const styles = useMemo(
     () =>
       StyleSheet.create({
@@ -493,6 +501,10 @@ function TeamPanelView({
           backgroundColor: theme.colors.surface2,
           borderColor: theme.colors.statusWarning,
         },
+        pillPool: {
+          backgroundColor: poolBadgePalette.bg,
+          borderColor: poolBadgePalette.border,
+        },
         pillTextSuccess: {
           color: theme.colors.statusSuccess,
           fontSize: 12,
@@ -505,6 +517,11 @@ function TeamPanelView({
         },
         pillTextAccent: {
           color: theme.colors.accent,
+          fontSize: 12,
+          fontWeight: "600",
+        },
+        pillTextPool: {
+          color: poolBadgePalette.text,
           fontSize: 12,
           fontWeight: "600",
         },
@@ -611,7 +628,7 @@ function TeamPanelView({
           gap: 6,
         },
       }),
-    [theme, layout.compact],
+    [theme, layout.compact, poolBadgePalette],
   );
 
   if (loading && !state) {
@@ -971,8 +988,8 @@ function TeamPanelView({
                       </View>
                     ) : null}
                     {poolSpecs.length >= 2 ? (
-                      <View style={[styles.pillBadge, styles.pillAccent]}>
-                        <Text style={styles.pillTextAccent}>
+                      <View style={[styles.pillBadge, styles.pillPool]}>
+                        <Text style={styles.pillTextPool}>
                           {t("panel.poolCountBadge", {
                             count: poolSpecs.length,
                           })}
@@ -1059,8 +1076,8 @@ function TeamPanelView({
                         </View>
                       ) : null}
                       {poolSpecs.length >= 2 ? (
-                        <View style={[styles.pillBadge, styles.pillAccent]}>
-                          <Text style={styles.pillTextAccent}>
+                        <View style={[styles.pillBadge, styles.pillPool]}>
+                          <Text style={styles.pillTextPool}>
                             {t("panel.poolCountBadge", {
                               count: poolSpecs.length,
                             })}

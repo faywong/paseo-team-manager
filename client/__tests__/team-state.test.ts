@@ -30,6 +30,7 @@ import {
   formatSessionOverrideTarget,
   hasDuplicatePoolModel,
   hasExcludedDirectory,
+  isDarkSurfaceColor,
   isValidRoleId,
   localizeModeLabel,
   localizeProviderControl,
@@ -41,6 +42,7 @@ import {
   removeExcludedDirectory,
   removePoolSlot,
   removeSessionMemberOverride,
+  resolveProviderBrandKey,
   setAllPresetMembersAuto,
   toggleMemberEnabled,
   updatePreset,
@@ -524,7 +526,7 @@ describe("brand SVG icon and host auto-match helpers", () => {
 });
 
 describe("semantic model spec pills and model pool helpers", () => {
-  it("builds localized semantic pills with elevated permission mode detection", () => {
+  it("builds split provider/model semantic pills with brand keys, thinkingTier, and modeTone", () => {
     const zhPills = buildModelSpecPills(
       {
         provider: "codex",
@@ -536,42 +538,148 @@ describe("semantic model spec pills and model pool helpers", () => {
       "zh-CN",
     );
     assert.deepEqual(zhPills, [
-      { key: "model", kind: "model", label: "codex/auto/gpt-6.2-sol" },
-      { key: "thinking:xhigh", kind: "thinking", label: "极高" },
-      { key: "mode:full-access", kind: "mode", label: "完全访问", elevated: true },
+      {
+        key: "provider:codex",
+        kind: "provider",
+        label: "codex",
+        providerKey: "codex",
+      },
+      {
+        key: "model:auto/gpt-6.2-sol",
+        kind: "model",
+        label: "auto/gpt-6.2-sol",
+        providerKey: "codex",
+      },
+      {
+        key: "thinking:xhigh",
+        kind: "thinking",
+        label: "极高",
+        thinkingTier: "max",
+      },
+      {
+        key: "mode:full-access",
+        kind: "mode",
+        label: "完全访问",
+        modeTone: "elevated",
+        elevated: true,
+      },
       { key: "feature:plan_mode", kind: "feature", label: "计划模式=关" },
       { key: "feature:service_tier", kind: "feature", label: "速度=普通" },
     ]);
 
-    for (const elevatedMode of ["full-access", "bypassPermissions", "yolo"]) {
+    // Auto or empty model omits the model pill cleanly
+    const autoPills = buildModelSpecPills(
+      {
+        provider: "auto",
+        model: "",
+        thinkingOptionId: "",
+        modeId: "",
+      },
+      "en",
+    );
+    assert.deepEqual(autoPills, [
+      {
+        key: "provider:auto",
+        kind: "provider",
+        label: "auto",
+        providerKey: "auto",
+      },
+    ]);
+
+    // Thinking tiers
+    const thinkingCases: ReadonlyArray<[string, "max" | "high" | "standard"]> = [
+      ["xhigh", "max"],
+      ["max", "max"],
+      ["ultra", "max"],
+      ["high", "high"],
+      ["medium", "standard"],
+      ["low", "standard"],
+      ["minimal", "standard"],
+    ];
+    for (const [thinkingId, expectedTier] of thinkingCases) {
       const pills = buildModelSpecPills(
         {
-          provider: "codex",
-          model: "gpt-5.4",
-          thinkingOptionId: "",
-          modeId: elevatedMode,
-          features: {},
+          provider: "antigravity",
+          model: "gemini-4-neon",
+          thinkingOptionId: thinkingId,
+          modeId: "",
         },
         "en",
       );
-      const modePill = pills.find((p) => p.kind === "mode");
-      assert.equal(modePill?.elevated, true, `Expected ${elevatedMode} to be elevated`);
+      const thinkingPill = pills.find((p) => p.kind === "thinking");
+      assert.equal(
+        thinkingPill?.thinkingTier,
+        expectedTier,
+        `Expected ${thinkingId} -> ${expectedTier}`,
+      );
     }
 
-    for (const normalMode of ["auto", "plan", "read-only"]) {
+    // Mode tones & elevated flag compatibility
+    const modeCases: ReadonlyArray<
+      [string, "elevated" | "auto" | "safe" | "neutral", boolean]
+    > = [
+      ["full-access", "elevated", true],
+      ["bypassPermissions", "elevated", true],
+      ["bypass", "elevated", true],
+      ["yolo", "elevated", true],
+      ["auto", "auto", false],
+      ["accept-edits", "auto", false],
+      ["default", "auto", false],
+      ["plan", "safe", false],
+      ["read-only", "safe", false],
+      ["readonly", "safe", false],
+      ["custom-sandbox", "neutral", false],
+    ];
+    for (const [modeId, expectedTone, expectedElevated] of modeCases) {
       const pills = buildModelSpecPills(
         {
-          provider: "codex",
-          model: "gpt-5.4",
+          provider: "claude",
+          model: "claude-opus-5-5",
           thinkingOptionId: "",
-          modeId: normalMode,
+          modeId,
         },
         "en",
       );
       const modePill = pills.find((p) => p.kind === "mode");
-      assert.equal(modePill?.elevated, false, `Expected ${normalMode} not to be elevated`);
+      assert.equal(modePill?.modeTone, expectedTone, `Expected ${modeId} tone`);
+      assert.equal(
+        modePill?.elevated,
+        expectedElevated,
+        `Expected ${modeId} elevated=${expectedElevated}`,
+      );
       assert.equal(pills.some((p) => p.kind === "thinking"), false);
     }
+  });
+
+  it("resolves provider brand keys and detects dark surface colors accurately", () => {
+    assert.equal(resolveProviderBrandKey("codex"), "codex");
+    assert.equal(resolveProviderBrandKey("OpenAI"), "codex");
+    assert.equal(resolveProviderBrandKey("antigravity"), "antigravity");
+    assert.equal(resolveProviderBrandKey("Gemini"), "antigravity");
+    assert.equal(resolveProviderBrandKey("google"), "antigravity");
+    assert.equal(resolveProviderBrandKey("claude"), "claude");
+    assert.equal(resolveProviderBrandKey("Anthropic"), "claude");
+    assert.equal(resolveProviderBrandKey("cc"), "claude");
+    assert.equal(resolveProviderBrandKey("CC"), "claude");
+    assert.equal(resolveProviderBrandKey("deepseek"), "deepseek");
+    assert.equal(resolveProviderBrandKey("account"), "account");
+
+    assert.equal(isDarkSurfaceColor("#000"), true);
+    assert.equal(isDarkSurfaceColor("#111827"), true);
+    assert.equal(isDarkSurfaceColor("#1e1e2eff"), true);
+    assert.equal(isDarkSurfaceColor("rgb(18, 22, 28)"), true);
+    assert.equal(isDarkSurfaceColor("rgba(15, 23, 42, 0.9)"), true);
+
+    assert.equal(isDarkSurfaceColor("#fff"), false);
+    assert.equal(isDarkSurfaceColor("#FFFFFF"), false);
+    assert.equal(isDarkSurfaceColor("#F8FAFCFF"), false);
+    assert.equal(isDarkSurfaceColor("rgb(248, 250, 252)"), false);
+    assert.equal(isDarkSurfaceColor("rgba(255, 255, 255, 1)"), false);
+
+    assert.equal(isDarkSurfaceColor(""), false);
+    assert.equal(isDarkSurfaceColor("transparent"), false);
+    assert.equal(isDarkSurfaceColor("#zzzzzz"), false);
+    assert.equal(isDarkSurfaceColor("rgb(999, 0, 0)"), false);
   });
 
   it("promotes, removes, and deduplicates model pool slots safely", () => {
