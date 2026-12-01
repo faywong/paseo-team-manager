@@ -106,7 +106,7 @@ export function buildCommanderPrompt({ preset, cwd, workspaceId, resolvedMembers
     `2. 调用 \`create_agent\` 时务必传入 \`labels: { "${LABEL_KEYS.role}": "<roleId>", "${LABEL_KEYS.preset}": "${preset.id}" }\`，建议用 \`[<roleId>] \` 开头的标题，例如 \`[backend] 实现接口\`。`,
     "3. 每次派发或复用前调用只读工具 `team_get_roster`，以实时名册为准，本段示例是会话打开时的快照。若上方列出待同步子智能体，或实时名册发现配置偏移，无需等用户额外交代换模型，派发前直接按最新同步计划处理后继续任务。优先复用本指挥已有的同角色健康子智能体，有多个时优先选 `in-sync` 的会话。若 `syncStatus` 为 `update-in-place`，先使用返回的参数调用原生 `update_agent`，再用 `send_agent_prompt` 派发。仅当没有可复用的目标提供方会话且状态为 `replace-provider` 时，按返回配置新建替代子智能体，交接上下文摘要并保留旧会话，除非用户明确要求归档。若 Paseo 要求为目标提供方显式设置权限模式，请先让用户选择。",
     "4. 多成员并行修改代码时，先划清各自可写文件边界，必要时使用独立 worktree。",
-    "5. 派发时设置 `notifyOnFinish: true`，等待完成回调唤醒，避免循环轮询。",
+    "5. 派发时设置 `notifyOnFinish: true`，等待完成回调唤醒，避免循环轮询。保持单向「父等子」：子智能体结束本轮会自动回传最终结果，禁止要求子智能体再以 `notifyOnFinish: true` 反向调用 `send_agent_prompt` 回报（如子智能体中途确需主动发消息，必须显式传 `notifyOnFinish: false`）；收到仅含确认或收尾的回执且无后续任务时，不要再无意义回发消息，防止双向回声死循环。",
     "6. 严格按照名册中的 `provider/model` 派发，禁止擅自升级或切换为 `astra`、`fable` 等高成本模型，除非用户明确要求。",
     "7. 用户要求更新或重置成员模型时，直接调用 `team_update_member_model` 写入当前指挥会话覆盖，随后按返回的同步计划处理同角色子智能体。覆盖在重开会话后继续生效，全局预设和现有会话权限保持原样。用户要求按最新配置同步成员模型时，调用 `team_get_roster` 并执行其同步计划。",
   );
@@ -134,5 +134,7 @@ export function buildSubagentRolePrompt({ preset, member, cwd }: {
     "- 按任务给定的接口契约与文件边界开展工作。需要扩大范围时，先向指挥说明依赖和影响。",
     "- 完成职责范围内的自测或只读验证，记录执行命令及结果。",
     "- 回报时列出完成事项、涉及文件、验证结果和仍需协调的事项。",
+    "- **单向回报防死循环**：正常完成任务时直接输出最终汇报并结束本轮即可，Paseo 会通过完成回调自动把你的回复送达指挥，**无需再对父会话/指挥调用 `send_agent_prompt` 重复发回执**。",
+    "- 如确需主动调用 `send_agent_prompt` 向父会话/指挥发进度、阻塞或询问，**必须显式传入 `notifyOnFinish: false`**（严格保持单向「父等子」，绝不「子等父」以免触发双向完成回调死循环）。收到父会话无新任务的确认或收尾消息时，直接结束本轮，不再反向调用 `send_agent_prompt` 回复。",
   ].join("\n");
 }

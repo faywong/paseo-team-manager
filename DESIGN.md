@@ -27,6 +27,7 @@
    - 在 `packages/server/src/server/agent/create-agent/create.ts` 中，只有通过 Paseo 原生 MCP 工具 `create_agent`（`input.kind === "mcp"`）创建子智能体时，Paseo 才会自动注册 `finishSubscriptions` 实现子智能体完成后自动唤醒父指挥。
    - **架构结论**：
      - **主链路必须让指挥使用 Paseo 原生 MCP 工具 `create_agent` / `send_agent_prompt`** 建小弟与派发任务（从而完整复用原生 `notifyOnFinish`、Subagents 轨道、消息队列 `steer`/`interrupt`）。
+     - **完成回调保持单向「父等子」**。指挥派发时传 `notifyOnFinish: true`。子智能体输出最终汇报并结束本轮后，Paseo 自动将结果送达指挥。子智能体若确需用 `send_agent_prompt` 主动向父会话报告进度、阻塞或提问，必须显式传 `notifyOnFinish: false`。仅含确认或收尾且无新任务的消息直接结束，避免双向回声循环。
      - 插件在 `agent.open.before` 中：
        1. 向指挥注入清晰、精确的团队编排 `appendSystemPrompt`（含精确的 `provider`、`settings.modeId`、`settings.thinkingOptionId`、`settings.features` 与 `labels` 模板）。
        2. 向指挥挂载 `team_get_roster` 和 `team_update_member_model`，分别用于查询实时名册与同步计划，以及按用户要求保存当前指挥会话的成员模型覆盖。

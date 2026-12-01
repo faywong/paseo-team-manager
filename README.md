@@ -12,6 +12,8 @@ Paseo Team Manager is a Paseo plugin (`>=0.17.1`) that equips top-level project 
 - **Cross-platform controls**: A sidebar entry, settings screen, live host provider and model catalog, Composer team selector, `/team` shortcuts, and a `⌘K` Command Center entry provide configuration and status access.
 - **Workspace policy**: Global settings, workspace or directory overrides, per-session metadata, and excluded directories determine whether team coordination applies.
 
+Completion callbacks flow one way. The Commander dispatches with `notifyOnFinish: true`, and Paseo delivers the subagent's final report when its turn ends. If a subagent needs to send progress, a blocker, or a question to the Commander through `send_agent_prompt`, it must pass `notifyOnFinish: false`. Acknowledgements and closing messages without a new task end the exchange.
+
 ## Default team
 
 The default full-stack preset enables Backend, Frontend, and Advisor. Reviewer, QA, and Explorer are optional.

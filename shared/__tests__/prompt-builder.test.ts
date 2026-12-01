@@ -104,6 +104,17 @@ test("commander examples carry permission modes only for the explicitly selected
   assert.doesNotMatch(buildCommanderPrompt({ preset: auto }), /"modeId"/);
 });
 
+test("the commander keeps completion callbacks one-way and stops acknowledgement loops", () => {
+  const [preset] = createDefaultPresets();
+  const prompt = buildCommanderPrompt({ preset });
+  const callbackRule = prompt.match(/^5\. .+$/m)?.[0] ?? "";
+  assert.match(callbackRule, /派发时设置 `notifyOnFinish: true`.*单向「父等子」/);
+  assert.match(callbackRule, /子智能体结束本轮会自动回传最终结果/);
+  assert.match(callbackRule, /禁止要求子智能体再以 `notifyOnFinish: true` 反向调用 `send_agent_prompt`/);
+  assert.match(callbackRule, /主动发消息，必须显式传 `notifyOnFinish: false`/);
+  assert.match(callbackRule, /仅含确认或收尾.*无后续任务.*不要再.*回发消息.*防止双向回声死循环/);
+});
+
 test("commander can make small changes when configured and receives trimmed extra instructions", () => {
   const [preset] = createDefaultPresets();
   const prompt = buildCommanderPrompt({ preset: {
@@ -135,4 +146,14 @@ test("the child prompt contains role duties, file boundaries and reporting", () 
     assert.ok(prompt.includes(text));
   }
   assert.doesNotMatch(prompt, /Commander|team_get_roster|team_update_member_model|禁止直接修改项目业务源码文件|create_agent/);
+});
+
+test("the child reports completion through Paseo and disables callbacks on necessary parent messages", () => {
+  const [preset] = createDefaultPresets();
+  const prompt = buildSubagentRolePrompt({ preset, member: preset.members[0] });
+  const [completion, proactive] = prompt.split("\n").slice(-2);
+  assert.match(completion, /单向回报防死循环.*输出最终汇报并结束本轮.*通过完成回调自动把你的回复送达指挥/);
+  assert.match(completion, /无需再对父会话\/指挥调用 `send_agent_prompt` 重复发回执/);
+  assert.match(proactive, /主动调用 `send_agent_prompt` 向父会话\/指挥.*必须显式传入 `notifyOnFinish: false`/);
+  assert.match(proactive, /无新任务的确认或收尾消息时，直接结束本轮，不再反向调用 `send_agent_prompt`/);
 });
