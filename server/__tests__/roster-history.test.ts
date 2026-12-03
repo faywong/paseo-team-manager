@@ -46,6 +46,7 @@ test("assigns overlapping calls to unbound entries and keeps repeat lookups agen
   assert.equal(history.findMatch("agent", { timestamp: timestamp(1_000), callId: "b" })?.snapshot, second.snapshot);
   assert.equal(history.findMatch("agent", { timestamp: timestamp(10_000), callId: "a" })?.snapshot, first.snapshot);
   assert.equal(history.findMatch("agent", { callId: "b" })?.snapshot, second.snapshot);
+  assert.equal(history.findMatch("agent", { callId: "c", timestamp: timestamp(1_000) }), null);
   assert.equal(history.findMatch("other", { callId: "a", timestamp: timestamp(1_000) }), null);
 });
 
@@ -68,14 +69,19 @@ test("evicts the least recently used agent and entry, clearing bindings to evict
 
 test("bounds call ID bindings independently of entries and clears all history", () => {
   const history = createRosterHistory({ maxBindingsPerAgent: 2 });
-  history.record("agent", entry("roster", 0));
-  for (const callId of ["recently-used", "old"]) history.findMatch("agent", { callId, timestamp: timestamp(0) });
+  history.record("agent", entry("first", 0));
+  history.record("agent", entry("second", 10_000));
+  history.record("agent", entry("third", 20_000));
+  history.findMatch("agent", { callId: "recently-used", timestamp: timestamp(0) });
+  history.findMatch("agent", { callId: "old", timestamp: timestamp(10_000) });
   history.findMatch("agent", { callId: "recently-used" });
-  history.findMatch("agent", { callId: "new", timestamp: timestamp(0) });
+  history.findMatch("agent", { callId: "new", timestamp: timestamp(20_000) });
 
   assert.equal(history.findMatch("agent", { callId: "old" }), null);
-  assert.equal(history.findMatch("agent", { callId: "recently-used" })?.snapshot.presetId, "roster");
-  assert.equal(history.findMatch("agent", { callId: "new" })?.snapshot.presetId, "roster");
+  assert.equal(history.findMatch("agent", { callId: "recently-used" })?.snapshot.presetId, "first");
+  assert.equal(history.findMatch("agent", { callId: "new" })?.snapshot.presetId, "third");
+  assert.equal(history.findMatch("agent", { callId: "trespass", timestamp: timestamp(10_000) }), null);
+  assert.equal(history.findMatch("agent", { callId: "old", timestamp: timestamp(10_000) })?.snapshot.presetId, "second");
   history.clear();
   assert.equal(history.findMatch("agent", { callId: "new", timestamp: timestamp(0) }), null);
 });

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { findSvgIconProblem } from "@getpaseo/plugin";
-import { evaluateSubagentSync, resolvePresetMembers, resolveRoleFromCatalog, resolveTeamMember } from "../catalog-defaults.ts";
+import { evaluateSubagentSync, isAntigravityNativeModel, pickCatalogDefaultModel, resolvePresetMembers, resolveRoleFromCatalog, resolveTeamMember } from "../catalog-defaults.ts";
 import { TEAM_MANAGER_ICON } from "../icon.ts";
 import { applySessionMemberOverridesToPreset, createDefaultPresets, getMemberModelSpecs, TeamMemberSchema } from "../settings.ts";
 import type { ProviderCatalogEntry } from "../contracts.ts";
@@ -98,6 +98,54 @@ test("a sync plan suggests a replacement for a different provider and handles un
     assert.equal(plan.updateAgentParams, null);
     assert.equal(plan.createAgentParams, null);
   }
+});
+
+test("bare caller providers and whitespace-only model targets never produce an in-sync plan", () => {
+  const [preset] = createDefaultPresets();
+  const member = preset.members[0];
+  const agent = { agentId: "child", roleId: member.roleId, provider: "codex", model: null, thinkingOptionId: null };
+  for (const target of [
+    resolveTeamMember(member, [], "codex"),
+    resolveTeamMember({ ...member, provider: "codex", model: "  " }, []),
+  ]) {
+    const plan = evaluateSubagentSync(agent, target, preset.id);
+    assert.equal(plan.syncStatus, "unresolved");
+    assert.equal(plan.targetProviderModel, null);
+    assert.equal(plan.updateAgentParams, null);
+    assert.equal(plan.createAgentParams, null);
+  }
+});
+
+test("sync restores omitted controlled features to their defaults and preserves explicit and unrelated values", () => {
+  const [preset] = createDefaultPresets();
+  const target = resolveTeamMember({
+    ...preset.members[0], provider: "codex", model: "gpt-5.4", modeId: "full-access", features: { trace: false },
+  }, [codex]);
+  const agent = {
+    agentId: "child", roleId: "backend", provider: "codex", model: "gpt-5.4", thinkingOptionId: null,
+    options: { service_tier: "priority", fast_mode: true, trace: true, custom: 3, unchanged: false },
+  };
+  const defaults = { service_tier: "default", fast_mode: false, trace: true, unchanged: false, absent: "default" };
+  assert.deepEqual(evaluateSubagentSync(agent, target, preset.id, defaults).updateAgentParams, {
+    agentId: "child", settings: { features: { trace: false, service_tier: "default", fast_mode: false } },
+  });
+  const synced = { ...agent, options: { ...agent.options, trace: false, service_tier: "default", fast_mode: false } };
+  assert.equal(evaluateSubagentSync(synced, target, preset.id, defaults).syncStatus, "in-sync");
+});
+
+test("the shared default picker filters retired, foreign and non-selectable models", () => {
+  const foreign = { id: "claude-sonnet", isDefault: true };
+  const retired = { id: "gemini-3.8-flash", isDefault: true };
+  const hidden = { id: "gemini-hidden", isSelectable: false };
+  const native = { id: "gemini-4-carbon" };
+  assert.equal(isAntigravityNativeModel(foreign), false);
+  assert.equal(isAntigravityNativeModel(retired), false);
+  assert.equal(isAntigravityNativeModel(native), true);
+  assert.equal(pickCatalogDefaultModel({ provider: " Antigravity ", models: [foreign, retired, hidden, native] }), native);
+  assert.equal(pickCatalogDefaultModel({ provider: "antigravity", models: [retired, foreign] }), undefined);
+  assert.equal(pickCatalogDefaultModel({ provider: "other", models: [retired, native] }), native);
+  assert.equal(pickCatalogDefaultModel(codex, { preferredIds: ["gpt-5.4"] })?.id, "gpt-5.4");
+  assert.equal(pickCatalogDefaultModel(codex, { preferredIds: ["auto/gpt-6.2-astra"], excludeHighCost: true })?.id, "auto/gpt-6.2-sol");
 });
 
 test("the brand icon is a valid self-contained inline SVG", () => {
@@ -293,7 +341,7 @@ test("manual pools preserve order, validate model-specific settings and promote 
     thinkingOptionId: "unsupported", features: { service_tier: "unsupported" },
     additionalModels: [
       { provider: "claude", model: "claude-sonnet", modeId: "plan", thinkingOptionId: "medium", features: { trace: true } },
-      { provider: "codex", model: "auto/gpt-6.2-sol", modeId: "bypassPermissions", thinkingOptionId: "xhigh", features: { service_tier: "default" } },
+      { provider: "codex", model: "auto/gpt-6.2-sol", modeId: "bypassPermissions", thinkingOptionId: "xhigh", features: { service_tier: "unsupported", trace: false } },
       { provider: "other-host", model: "custom", modeId: "custom-mode" },
     ],
   });
@@ -304,9 +352,9 @@ test("manual pools preserve order, validate model-specific settings and promote 
   assert.equal(explicit.status, "explicit");
   assert.equal(explicit.fallbackReason, null);
   const expected = [
-    { ...primary, provider: "codex", thinkingOptionId: "", features: {} },
+    { ...primary, provider: "codex", thinkingOptionId: "" },
     claudeSpec,
-    { ...sol, modeId: "" },
+    { ...sol, modeId: "", features: { trace: false } },
   ];
   assert.deepEqual(explicit.resolvedPool, expected);
   assert.deepEqual(getMemberModelSpecs(explicit.member), expected);

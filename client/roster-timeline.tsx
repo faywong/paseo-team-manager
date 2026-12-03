@@ -156,6 +156,7 @@ export function TeamRosterTimelineCard({
       : data.embeddedText
         ? "embedded"
         : null;
+  const isCallFailed = data.status === "failed";
   const effectiveError = rpcError ?? data.errorText ?? null;
 
   const headerState = useMemo(
@@ -458,8 +459,8 @@ export function TeamRosterTimelineCard({
   );
 
   const poolBadgePalette = useMemo(
-    () => getPoolBadgePalette(theme.colors.surface0),
-    [theme.colors.surface0],
+    () => getPoolBadgePalette(theme.colors.surface0, theme.colors.foreground),
+    [theme.colors.surface0, theme.colors.foreground],
   );
 
   const renderPill = (
@@ -600,7 +601,7 @@ export function TeamRosterTimelineCard({
             contentContainerStyle={styles.bodyContent}
             nestedScrollEnabled
           >
-            {effectiveError ? (
+            {isCallFailed || effectiveError ? (
               <View style={styles.errorBox}>
                 <View style={styles.errorHeader}>
                   <Icon
@@ -609,11 +610,19 @@ export function TeamRosterTimelineCard({
                     color={theme.colors.statusDanger}
                   />
                   <Text style={styles.errorTitle}>
-                    {t("rosterTimeline.errorTitle")}
+                    {isCallFailed
+                      ? t("rosterTimeline.failedSummary")
+                      : t("rosterTimeline.errorTitle")}
                   </Text>
                 </View>
-                <Text style={styles.dangerText}>{effectiveError}</Text>
-                {renderRefreshButton(t("rosterTimeline.retryAction"))}
+                <Text style={styles.dangerText}>
+                  {effectiveError ?? t("rosterTimeline.failedDetailFallback")}
+                </Text>
+                {renderRefreshButton(
+                  isCallFailed
+                    ? t("rosterTimeline.viewCurrentRosterAction")
+                    : t("rosterTimeline.retryAction"),
+                )}
               </View>
             ) : null}
 
@@ -830,7 +839,7 @@ export function TeamRosterTimelineCard({
                   </Text>
                 </View>
               </View>
-            ) : !isWaiting && !effectiveError ? (
+            ) : !isWaiting && !effectiveError && !isCallFailed ? (
               <View style={styles.section}>
                 <Text style={styles.mutedText}>
                   {data.status === "canceled"

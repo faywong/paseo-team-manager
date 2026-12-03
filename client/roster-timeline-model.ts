@@ -151,6 +151,12 @@ export function describeRosterCardHeaderState(input: {
   readonly hasEmbeddedText: boolean;
   readonly hasError: boolean;
 }): RosterCardHeaderState {
+  if (input.status === "failed") {
+    return { kind: "failed" };
+  }
+  if (input.status === "canceled") {
+    return { kind: "canceled" };
+  }
   if (input.snapshot) {
     const stats = summarizeRosterSnapshot(input.snapshot);
     return {
@@ -165,11 +171,8 @@ export function describeRosterCardHeaderState(input: {
   if (input.status === "running") {
     return { kind: "running" };
   }
-  if (input.status === "failed" || input.hasError) {
+  if (input.hasError) {
     return { kind: "failed" };
-  }
-  if (input.status === "canceled") {
-    return { kind: "canceled" };
   }
   if (input.hasEmbeddedText) {
     return { kind: "text" };
@@ -295,6 +298,6 @@ export function shouldAutoFetchRosterDetail(
   if (data.embeddedText !== null) return false;
   if (data.status === "running") return false;
   if (data.status === "canceled") return false;
-  if (data.status === "failed" && data.errorText !== null) return false;
+  if (data.status === "failed") return false;
   return true;
 }

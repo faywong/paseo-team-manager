@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { homedir } from "node:os";
 import { test } from "node:test";
-import type { AgentToolDefinition, PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
+import type { AgentToolDefinition, PluginHookRequests, PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
 import contribute from "../../index.server.ts";
 import {
-  getProviderCatalogRpc, getProviderControlsRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc,
+  clearSessionOverridesRpc, getProviderCatalogRpc, getProviderControlsRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc,
 } from "../../shared/contracts.ts";
 import { LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL, parseTeamSettings, teamSettings } from "../../shared/settings.ts";
 import { createSettingsCache } from "../settings-cache.ts";
@@ -83,7 +83,7 @@ test("entry registers both hooks and all RPCs, uses a racing settings update and
   });
   assert.deepEqual([...fixture.hooks.keys()], ["agent.create.before", "agent.open.before"]);
   assert.deepEqual([...fixture.handlers.keys()], [
-    "team.provider_catalog", "team.provider_controls", "team.workspace_state", "team.preview_prompt", "team.roster_call_detail",
+    "team.provider_catalog", "team.provider_controls", "team.workspace_state", "team.preview_prompt", "team.roster_call_detail", clearSessionOverridesRpc.name,
   ]);
 
   const defaults = parseTeamSettings({});
@@ -151,6 +151,7 @@ test("entry registers both hooks and all RPCs, uses a racing settings update and
   assert.equal((createResult as { metadata: Record<string, unknown> }).metadata[METADATA_KEYS.presetId], "latest");
 
   const catalog = getProviderCatalogRpc.output.parse(await call(getProviderCatalogRpc.name, { cwd, refresh: true }));
+  assert.deepEqual(await call(getProviderCatalogRpc.name, { cwd: `${cwd}//` }), catalog);
   assert.deepEqual(providerCalls, [
     ["snapshot", { cwd }],
     ["listControls", { provider: "codex/auto/gpt-6.2-sol", modeId: "full-access", cwd }],
@@ -193,7 +194,7 @@ test("entry registers both hooks and all RPCs, uses a racing settings update and
   const metadata = { [METADATA_KEYS.memberOverrides]: overrides };
   entries[0] = { ...entries[0], metadata };
   const resumed = await openHook({ request: { ...open, reason: "resume", metadata } }, { paseo }) as typeof openResult;
-  assert.match(resumed.appendSystemPrompt[0], /当前会话模型覆盖已生效[\s\S]*"provider": "codex\/other"/);
+  assert.match(resumed.appendSystemPrompt[0], /当前会话模型覆盖已生效[\s\S]*"provider":"codex\/other"/);
   const updated = getWorkspaceTeamStateRpc.output.parse(await call(getWorkspaceTeamStateRpc.name, { workspaceId: "workspace", agentId: "root" }));
   assert.deepEqual(updated.sessionMemberOverrides, overrides);
   assert.deepEqual(updated.activePreset.members.find(({ roleId }) => roleId === "frontend")?.model, "other");
@@ -248,16 +249,143 @@ test("entry registers both hooks and all RPCs, uses a racing settings update and
 test("cache keeps the last valid values across read failures, invalid updates and disposal", async () => {
   const fixture = createServerFixture(async () => { throw new Error("read failed"); });
   const cache = createSettingsCache(fixture.context);
+  assert.equal(cache.getStatus(), "loading");
+  assert.equal(cache.isReady(), false);
   await cache.waitReady();
+  assert.equal(cache.getStatus(), "error");
+  assert.equal(cache.isReady(), false);
   assert.equal(cache.getSettings().enabled, true);
   fixture.updateSettings({ status: "ready", revision: "1", values: parseTeamSettings({ enabled: false }) });
+  assert.equal(cache.getStatus(), "ready");
   fixture.updateSettings({ status: "invalid", revision: "2", error: "invalid settings" });
+  assert.equal(cache.getStatus(), "invalid");
+  assert.equal(cache.isReady(), true);
   assert.equal(cache.getSettings().enabled, false);
   await cache.dispose();
   await cache.dispose();
   fixture.updateSettings({ status: "ready", revision: "3", values: parseTeamSettings({}) });
   assert.equal(cache.getSettings().enabled, false);
   assert.deepEqual(fixture.cleanupEvents, ["settings"]);
+});
+
+test("a subscription's early invalid event does not discard a valid initial read", async (t) => {
+  let resolveRead!: (state: SettingsState) => void;
+  const fixture = createServerFixture(() => new Promise((resolve) => { resolveRead = resolve; }));
+  const cache = createSettingsCache(fixture.context);
+  t.after(cache.dispose);
+  await Promise.resolve();
+  fixture.updateSettings({ status: "invalid", revision: "2", error: "temporarily invalid" });
+  assert.equal(cache.getStatus(), "invalid");
+  assert.equal(cache.isReady(), false);
+  const values = parseTeamSettings({ enabled: false });
+  resolveRead({ status: "ready", revision: "1", values });
+  await cache.waitReady();
+  assert.equal(cache.getStatus(), "ready");
+  assert.equal(cache.isReady(), true);
+  assert.deepEqual(cache.getSettings(), values);
+});
+
+const createRequest0171: PluginHookRequests["agent.create.before"] = {
+  config: { provider: "codex", cwd },
+  metadata: { [METADATA_KEYS.roleId]: "backend" },
+};
+const interactiveOpen: PluginHookRequests["agent.open.before"] = {
+  agentId: "commander", workspaceId: "workspace", provider: "codex", cwd, reason: "resume", purpose: "interactive",
+  title: null, background: false, labels: {}, metadata: {}, tools: [], env: {}, mcpServers: {},
+};
+
+test("both waiting hooks skip invalid initial settings and recover on a valid subscription update", async (t) => {
+  for (const read of [
+    async () => ({ status: "invalid", revision: "1", error: "Invalid settings" } as const),
+    async () => { throw new Error("Settings unavailable"); },
+  ]) {
+    const fixture = createServerFixture(read);
+    t.after(contribute(fixture.context));
+    let catalogCalls = 0;
+    const paseo = {
+      providers: { snapshot: async () => { catalogCalls++; return { generatedAt: snapshotDate, entries: [] }; } },
+      agents: { list: async () => ({ entries: [], pageInfo: { nextCursor: null } }) },
+    } as unknown as PaseoApi;
+    const create = () => fixture.hooks.get("agent.create.before")!({ request: createRequest0171 }, { paseo });
+    const open = () => fixture.hooks.get("agent.open.before")!({ request: interactiveOpen }, { paseo });
+    assert.equal(await create(), undefined);
+    assert.equal(await open(), undefined);
+    const clear = fixture.handlers.get(clearSessionOverridesRpc.name)!;
+    assert.equal(clearSessionOverridesRpc.output.parse(await clear({ agentId: "commander", clearAll: true }, { paseo })).ok, false);
+    assert.equal(catalogCalls, 0);
+    fixture.updateSettings({ status: "ready", revision: "2", values: parseTeamSettings({}) });
+    assert.ok(await open());
+    assert.equal(catalogCalls, 1);
+  }
+});
+
+test("0.17.1 and 0.18.x create requests scope defaults before fetching the catalog", async (t) => {
+  const fixture = createServerFixture(async () => ({
+    status: "ready", revision: "1",
+    values: parseTeamSettings({ workspaceOverrides: { off: { enabled: false }, on: { enabled: true } } }),
+  }));
+  t.after(contribute(fixture.context));
+  const snapshots: string[] = [];
+  const paseo = { providers: {
+    snapshot: async ({ cwd }: { cwd: string }) => { snapshots.push(cwd); return snapshot; },
+    listControls: async () => ({ controls }),
+  } } as unknown as PaseoApi;
+  const create = (request: unknown) => fixture.hooks.get("agent.create.before")!({ request }, { paseo });
+  const open = (request: unknown) => fixture.hooks.get("agent.open.before")!({ request }, { paseo });
+  const createRequest0182 = { ...createRequest0171, workspaceId: "off" };
+  assert.equal(await create(createRequest0182), undefined);
+  assert.equal(await create({ ...createRequest0171, config: { ...createRequest0171.config, workspaceId: "off" } }), undefined);
+  assert.equal(await create({ ...createRequest0171, metadata: { [METADATA_KEYS.roleId]: "  " } }), undefined);
+  assert.equal(await open({ ...interactiveOpen, workspaceId: "off" }), undefined);
+  assert.deepEqual(snapshots, []);
+  const otherWorkspace = { ...createRequest0182, workspaceId: "on", config: { ...createRequest0171.config, workspaceId: "off" } };
+  assert.equal((await create(otherWorkspace) as typeof otherWorkspace).workspaceId, "on");
+  assert.equal((await create(createRequest0171) as typeof createRequest0171).config.model, "auto/gpt-6.2-sol");
+  assert.deepEqual(snapshots, [cwd]);
+  fixture.updateSettings({ status: "ready", revision: "2", values: parseTeamSettings({ enforceMemberDefaultsOnCreate: false }) });
+  assert.equal(await create({ ...createRequest0171, config: { ...createRequest0171.config, cwd: "/other" } }), undefined);
+  fixture.updateSettings({ status: "ready", revision: "3", values: parseTeamSettings({ enabled: false }) });
+  assert.equal(await create({ ...createRequest0171, config: { ...createRequest0171.config, cwd: "/other" } }), undefined);
+  assert.equal(await open({ ...interactiveOpen, cwd: "/other" }), undefined);
+  assert.deepEqual(snapshots, [cwd]);
+});
+
+test("children inherit parent enablement and preset through a bounded lookup without querying the model catalog", async (t) => {
+  const defaults = parseTeamSettings({});
+  const [preset] = defaults.presets;
+  const alternate = { ...preset, id: "alternate", name: "Parent preset", members: preset.members.map((member) => ({
+    ...member, rolePrompt: "Parent-specific role instructions",
+  })) };
+  const values = parseTeamSettings({ ...defaults, autoApplyToNewTopLevelAgents: false, presets: [preset, alternate] });
+  const fixture = createServerFixture(async () => ({ status: "ready", revision: "1", values }));
+  t.after(contribute(fixture.context));
+  const parentIds: string[] = [];
+  const paseo = { agents: {
+    ref: (id: string) => ({ refresh: async () => {
+      parentIds.push(id);
+      if (id === "rejected") throw new Error("parent unavailable");
+      if (id === "stalled") return new Promise<never>(() => {});
+      return { agent: {
+        id, cwd, workspaceId: "parent-workspace", labels: {},
+        metadata: { [METADATA_KEYS.teamEnabled]: true, [METADATA_KEYS.presetId]: alternate.id },
+      } };
+    } }),
+  } } as unknown as PaseoApi;
+  const request = { ...interactiveOpen, agentId: "child", labels: {
+    [PARENT_AGENT_ID_LABEL]: "parent", [LABEL_KEYS.role]: "backend",
+  } };
+  const open = (requested: typeof interactiveOpen) =>
+    fixture.hooks.get("agent.open.before")!({ request: requested }, { paseo }) as Promise<typeof interactiveOpen | undefined>;
+  assert.match((await open(request))?.appendSystemPrompt?.[0] ?? "", /Parent-specific role instructions/);
+  const labeled = await open({ ...request, labels: { ...request.labels, [LABEL_KEYS.preset]: preset.id } });
+  assert.match(labeled?.appendSystemPrompt?.[0] ?? "", /全栈开发团队/);
+  assert.deepEqual(labeled?.tools, []);
+  assert.equal(await open({ ...request, metadata: { [METADATA_KEYS.teamEnabled]: false } }), undefined);
+  assert.ok(await open({ ...request, metadata: { [METADATA_KEYS.teamEnabled]: true } }));
+  for (const id of ["rejected", "stalled"]) {
+    assert.equal(await open({ ...request, labels: { ...request.labels, [PARENT_AGENT_ID_LABEL]: id } }), undefined);
+  }
+  assert.deepEqual(parentIds, ["parent", "parent", "rejected", "stalled"]);
 });
 
 test("cache subscriptions start after the first read and only report changed ready values", async () => {
@@ -317,9 +445,9 @@ test("opening commanders discard a drift snapshot if scheduling settings change 
   fixture.updateSettings({ status: "ready", revision: "2", values: changed });
   releaseList();
   const result = await pending;
-  assert.match(result.appendSystemPrompt[0], /"provider": "codex\/other"/);
+  assert.match(result.appendSystemPrompt[0], /"provider":"codex\/other"/);
   assert.doesNotMatch(result.appendSystemPrompt[0], /### 待自动同步的已有子智能体/);
-  assert.match(result.appendSystemPrompt[0], /`team_get_roster`，以实时名册为准/);
+  assert.match(result.appendSystemPrompt[0], /`team_get_roster`，按实时计划直接同步/);
 });
 
 test("workspace state still resolves directory policy when either host lookup is unavailable", async (t) => {

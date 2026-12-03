@@ -1,0 +1,253 @@
+import assert from "node:assert/strict";
+import { afterEach, describe, it } from "node:test";
+import type { PluginClientContext } from "@getpaseo/plugin/client";
+import {
+  DEFAULT_TEAM_SETTINGS,
+  type TeamSettingsValues,
+} from "../../shared/settings.ts";
+import {
+  bindSettingsStore,
+  getSettingsStoreSnapshot,
+  patchTeamSettings,
+  refreshTeamSettings,
+} from "../settings-store.ts";
+import { updateWorkspaceOverride } from "../team-state.ts";
+
+interface Deferred<T> {
+  readonly promise: Promise<T>;
+  readonly resolve: (value: T) => void;
+  readonly reject: (reason?: unknown) => void;
+}
+
+function createDeferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+type UnknownResult = unknown;
+
+function makeMockClient(
+  rpcImpl: (contract: { readonly name: string }, input: UnknownResult) => Promise<UnknownResult>,
+): PluginClientContext {
+  return {
+    rpc: rpcImpl as PluginClientContext["rpc"],
+    openSettings: () => {},
+  } as unknown as PluginClientContext;
+}
+
+let activeUnbind: (() => void) | null = null;
+
+afterEach(() => {
+  if (activeUnbind) {
+    activeUnbind();
+    activeUnbind = null;
+  }
+});
+
+describe("client settings-store hardening", () => {
+  it("marks invalid reads with null revision and refuses writes without overwriting user settings", async () => {
+    const writeCalls: unknown[] = [];
+    const client = makeMockClient(async (contract, input) => {
+      if (contract.name === "settings.team.read") {
+        return {
+          status: "invalid",
+          revision: "rev-corrupt",
+          error: "Schema validation failed",
+        };
+      }
+      if (contract.name === "settings.team.write") {
+        writeCalls.push(input);
+        return { status: "saved", revision: "rev-2", values: DEFAULT_TEAM_SETTINGS };
+      }
+      throw new Error(`Unexpected RPC: ${contract.name}`);
+    });
+
+    activeUnbind = bindSettingsStore(client);
+    const snap = await refreshTeamSettings();
+
+    assert.equal(snap.status, "invalid");
+    assert.equal(snap.revision, null);
+    assert.equal(snap.loaded, true);
+    assert.deepEqual(snap.values, DEFAULT_TEAM_SETTINGS);
+
+    const ok = await patchTeamSettings((current) => ({
+      workspaceOverrides: updateWorkspaceOverride(current, "ws-1", {
+        enabled: false,
+      }).workspaceOverrides,
+    }));
+
+    assert.equal(ok, false);
+    assert.equal(writeCalls.length, 0);
+    assert.equal(getSettingsStoreSnapshot().status, "invalid");
+    assert.equal(getSettingsStoreSnapshot().saving, false);
+  });
+
+  it("marks initial read failure as error and preserves ready snapshot on transient read failure", async () => {
+    let shouldFail = true;
+    const customValues: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      enabled: false,
+    };
+
+    const client = makeMockClient(async (contract) => {
+      if (contract.name === "settings.team.read") {
+        if (shouldFail) {
+          throw new Error("Host disconnected");
+        }
+        return { status: "ready", revision: "rev-1", values: customValues };
+      }
+      throw new Error(`Unexpected RPC: ${contract.name}`);
+    });
+
+    activeUnbind = bindSettingsStore(client);
+    await refreshTeamSettings();
+    assert.equal(getSettingsStoreSnapshot().status, "error");
+    assert.equal(getSettingsStoreSnapshot().revision, null);
+
+    shouldFail = false;
+    await refreshTeamSettings();
+    assert.equal(getSettingsStoreSnapshot().status, "ready");
+    assert.equal(getSettingsStoreSnapshot().revision, "rev-1");
+    assert.equal(getSettingsStoreSnapshot().values.enabled, false);
+
+    shouldFail = true;
+    await refreshTeamSettings();
+    assert.equal(getSettingsStoreSnapshot().status, "ready");
+    assert.equal(getSettingsStoreSnapshot().revision, "rev-1");
+    assert.equal(getSettingsStoreSnapshot().values.enabled, false);
+  });
+
+  it("discards out-of-order read responses so revision never regresses", async () => {
+    const read1 = createDeferred<UnknownResult>();
+    const read2 = createDeferred<UnknownResult>();
+    let readCount = 0;
+
+    const client = makeMockClient(async (contract) => {
+      if (contract.name === "settings.team.read") {
+        readCount += 1;
+        if (readCount === 1) return read1.promise;
+        if (readCount === 2) return read2.promise;
+        return {
+          status: "ready",
+          revision: "rev-3",
+          values: { ...DEFAULT_TEAM_SETTINGS, enabled: true },
+        };
+      }
+      throw new Error(`Unexpected RPC: ${contract.name}`);
+    });
+
+    activeUnbind = bindSettingsStore(client);
+    // bindSettingsStore already kicked off readCount === 1; trigger readCount === 2 now
+    const secondRefresh = refreshTeamSettings();
+
+    // Newer read resolves first with rev-2
+    read2.resolve({
+      status: "ready",
+      revision: "rev-2",
+      values: { ...DEFAULT_TEAM_SETTINGS, enabled: false },
+    });
+    await secondRefresh;
+    assert.equal(getSettingsStoreSnapshot().revision, "rev-2");
+    assert.equal(getSettingsStoreSnapshot().values.enabled, false);
+
+    // Older read resolves later with stale rev-1 and must be discarded
+    read1.resolve({
+      status: "ready",
+      revision: "rev-1",
+      values: { ...DEFAULT_TEAM_SETTINGS, enabled: true },
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    assert.equal(getSettingsStoreSnapshot().revision, "rev-2");
+    assert.equal(getSettingsStoreSnapshot().values.enabled, false);
+  });
+
+  it("serializes concurrent functional writes in FIFO order and replays updater on conflict", async () => {
+    let serverRevision = "rev-1";
+    let serverValues: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      workspaceOverrides: {},
+    };
+    const writeRevisions: string[] = [];
+    let forceFirstConflict = true;
+
+    const client = makeMockClient(async (contract, input) => {
+      if (contract.name === "settings.team.read") {
+        return {
+          status: "ready",
+          revision: serverRevision,
+          values: serverValues,
+        };
+      }
+      if (contract.name === "settings.team.write") {
+        const req = input as { revision: string; values: TeamSettingsValues };
+        writeRevisions.push(req.revision);
+
+        if (forceFirstConflict) {
+          forceFirstConflict = false;
+          // Simulate concurrent remote edit on workspace-remote
+          serverRevision = "rev-remote";
+          serverValues = updateWorkspaceOverride(serverValues, "ws-remote", {
+            enabled: false,
+            presetId: "default-fullstack",
+          });
+          return { status: "conflict", error: "Revision mismatch" };
+        }
+
+        if (req.revision !== serverRevision) {
+          return { status: "conflict", error: "Revision mismatch" };
+        }
+
+        const nextSeq = writeRevisions.length + 1;
+        serverRevision = `rev-saved-${nextSeq}`;
+        serverValues = req.values;
+        return {
+          status: "saved",
+          revision: serverRevision,
+          values: serverValues,
+        };
+      }
+      throw new Error(`Unexpected RPC: ${contract.name}`);
+    });
+
+    activeUnbind = bindSettingsStore(client);
+    await refreshTeamSettings();
+
+    // Launch two concurrent patches for ws-a and ws-b
+    const [okA, okB] = await Promise.all([
+      patchTeamSettings((current) => ({
+        workspaceOverrides: updateWorkspaceOverride(current, "ws-a", {
+          ...current.workspaceOverrides["ws-a"],
+          enabled: true,
+        }).workspaceOverrides,
+      })),
+      patchTeamSettings((current) => ({
+        workspaceOverrides: updateWorkspaceOverride(current, "ws-b", {
+          ...current.workspaceOverrides["ws-b"],
+          enabled: false,
+        }).workspaceOverrides,
+      })),
+    ]);
+
+    assert.equal(okA, true);
+    assert.equal(okB, true);
+    assert.equal(getSettingsStoreSnapshot().saving, false);
+
+    // Remote override, ws-a, and ws-b must all be preserved!
+    assert.deepEqual(getSettingsStoreSnapshot().values.workspaceOverrides, {
+      "ws-remote": { enabled: false, presetId: "default-fullstack" },
+      "ws-a": { enabled: true },
+      "ws-b": { enabled: false },
+    });
+    // First attempt conflicted on rev-1, retried on rev-remote, then ws-b wrote on the saved revision
+    assert.equal(writeRevisions[0], "rev-1");
+    assert.equal(writeRevisions[1], "rev-remote");
+    assert.equal(writeRevisions[2], "rev-saved-3");
+  });
+});

@@ -117,6 +117,7 @@ export const workspaceTeamStateOutputSchema = z.object({
   excludedByDirectory: z.string().nullable(),
   activePresetId: z.string(),
   activePreset: TeamPresetSchema,
+  activeCommanderId: z.string().nullable().optional(),
   sessionMemberOverrides: SessionMemberOverridesMapSchema.default({}),
   resolvedMembers: z.array(ResolvedMemberSummarySchema),
   agents: z.array(WorkspaceTeamAgentSchema),
@@ -146,6 +147,16 @@ export const rosterCallDetailOutputSchema = z.object({
   snapshot: RosterSnapshotSchema.nullable(),
   error: z.string().nullable(),
 });
+export const clearSessionOverridesInputSchema = z.object({
+  agentId: z.string().min(1),
+  roleId: z.string().trim().min(1).max(48).optional(),
+  clearAll: z.boolean().optional(),
+});
+export const clearSessionOverridesOutputSchema = z.object({
+  ok: z.boolean(),
+  sessionMemberOverrides: SessionMemberOverridesMapSchema,
+  error: z.string().nullable(),
+});
 
 export const getProviderCatalogRpc = defineRpc({
   name: "team.provider_catalog", input: providerCatalogInputSchema, output: providerCatalogOutputSchema,
@@ -161,6 +172,9 @@ export const previewCommanderPromptRpc = defineRpc({
 });
 export const getRosterCallDetailRpc = defineRpc({
   name: "team.roster_call_detail", input: rosterCallDetailInputSchema, output: rosterCallDetailOutputSchema,
+});
+export const clearSessionOverridesRpc = defineRpc({
+  name: "team.clear_session_overrides", input: clearSessionOverridesInputSchema, output: clearSessionOverridesOutputSchema,
 });
 
 export type ProviderCatalogControl = z.infer<typeof ProviderCatalogControlSchema>;
@@ -182,3 +196,5 @@ export type PreviewCommanderPromptInput = z.infer<typeof previewCommanderPromptI
 export type PreviewCommanderPromptOutput = z.infer<typeof previewCommanderPromptOutputSchema>;
 export type RosterCallDetailInput = z.infer<typeof rosterCallDetailInputSchema>;
 export type RosterCallDetailOutput = z.infer<typeof rosterCallDetailOutputSchema>;
+export type ClearSessionOverridesInput = z.infer<typeof clearSessionOverridesInputSchema>;
+export type ClearSessionOverridesOutput = z.infer<typeof clearSessionOverridesOutputSchema>;

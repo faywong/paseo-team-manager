@@ -1,3 +1,4 @@
+import type { PluginAgentSnapshot } from "@getpaseo/plugin";
 import {
   useAgent,
   useAgents,
@@ -18,6 +19,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import {
+  clearSessionOverridesRpc,
   getWorkspaceTeamStateRpc,
   type ResolvedMemberSummary,
   type ResolvedModelSpec,
@@ -30,7 +32,6 @@ import {
   formatProviderModel,
   getMemberModelSpecs,
   METADATA_KEYS,
-  type SessionMemberOverridesMap,
   type TeamMember,
 } from "../shared/settings.ts";
 import { messages } from "./messages.ts";
@@ -47,7 +48,6 @@ import {
   formatSessionOverrideTarget,
   localizeModeLabel,
   localizeThinkingLabel,
-  removeSessionMemberOverride,
   updateWorkspaceOverride,
 } from "./team-state.ts";
 
@@ -55,46 +55,14 @@ type Str = string;
 type Bool = boolean;
 type NullableStr = Str | null;
 type NullableState = WorkspaceTeamStateOutput | null;
-type SerializedOverrideEntry = Record<
-  Str,
-  Str | Record<Str, Str | Bool | number>
->;
-type SerializedOverridesMap = Record<Str, SerializedOverrideEntry>;
 
-function serializeOverridesForMetadata(
-  overrides: SessionMemberOverridesMap | null,
-): SerializedOverridesMap | null {
-  if (!overrides) return null;
-  const entries = Object.entries(overrides);
-  if (entries.length === 0) return null;
-  const result: SerializedOverridesMap = {};
-  for (const [roleId, item] of entries) {
-    const clean: SerializedOverrideEntry = {
-      provider: item.provider,
-      model: item.model,
-    };
-    if (item.thinkingOptionId !== undefined) {
-      clean.thinkingOptionId = item.thinkingOptionId;
-    }
-    if (item.features !== undefined) {
-      clean.features = { ...item.features };
-    }
-    if (item.updatedAt !== undefined) {
-      clean.updatedAt = item.updatedAt;
-    }
-    if (item.baseFingerprint !== undefined) {
-      clean.baseFingerprint = item.baseFingerprint;
-    }
-    result[roleId] = clean;
-  }
-  return result;
-}
+const PANEL_REFRESH_DEBOUNCE_MS = 250;
 
 interface TeamPanelViewProps {
   readonly workspaceId: Str;
   readonly agentId?: Str;
   readonly agentStatus?: Str | null;
-  readonly agentUpdatedAt?: Str | null;
+  readonly agentDisplaySignature?: Str | null;
   readonly revision: number;
   readonly theme: PluginSurfaceProps["theme"];
   readonly layout: PluginSurfaceProps["layout"];
@@ -181,7 +149,7 @@ function TeamPanelView({
   workspaceId,
   agentId,
   agentStatus,
-  agentUpdatedAt,
+  agentDisplaySignature,
   revision,
   theme,
   layout,
@@ -191,56 +159,113 @@ function TeamPanelView({
   const toast = useToast();
   const paseo = usePaseo();
   const fetchTeamState = useRpc(getWorkspaceTeamStateRpc);
-  const { values: settingsValues, revision: settingsRevision } =
-    useTeamSettingsStore();
+  const clearSessionOverrides = useRpc(clearSessionOverridesRpc);
+  const { revision: settingsRevision } = useTeamSettingsStore();
 
-  const workspaceInfo = useWorkspace(workspaceId, (workspace) => ({
-    name: workspace.title || workspace.name,
-    directory: workspace.directory,
-  }));
+  const workspaceName = useWorkspace(
+    workspaceId,
+    (workspace) => workspace.title || workspace.name,
+  );
+  const workspaceDirectory = useWorkspace(
+    workspaceId,
+    (workspace) => workspace.directory,
+  );
 
-  const workspaceAgentRefs = useAgents({
-    where: (agent) => agent.workspaceId === workspaceId,
-  });
+  const workspaceAgentsQuery = useMemo(
+    () => ({
+      where: (agent: PluginAgentSnapshot) => agent.workspaceId === workspaceId,
+    }),
+    [workspaceId],
+  );
+  const workspaceAgentRefs = useAgents(workspaceAgentsQuery);
+  const workspaceAgentIdsKey = useMemo(
+    () =>
+      workspaceAgentRefs
+        .map((ref) => ref.id)
+        .sort()
+        .join(","),
+    [workspaceAgentRefs],
+  );
 
   const [state, setState] = useState<NullableState>(null);
   const [loading, setLoading] = useState<Bool>(true);
+  const [refreshing, setRefreshing] = useState<Bool>(false);
   const [error, setError] = useState<NullableStr>(null);
   const [busyAction, setBusyAction] = useState<Bool>(false);
+  const stateRef = useRef<NullableState>(null);
+  stateRef.current = state;
   const reqIdRef = useRef(0);
+  const scopeKeyRef = useRef<Str>("");
 
-  const loadState = useCallback(async () => {
-    const reqId = reqIdRef.current + 1;
-    reqIdRef.current = reqId;
-    setLoading(true);
-    setError(null);
-    try {
-      const next = await fetchTeamState({
-        workspaceId,
-        agentId,
-        cwd: workspaceInfo?.directory ?? undefined,
-      });
-      if (reqIdRef.current !== reqId) return;
-      setState(next);
-    } catch (err) {
-      if (reqIdRef.current !== reqId) return;
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (reqIdRef.current === reqId) {
-        setLoading(false);
+  const loadState = useCallback(
+    async (options?: { readonly silent?: Bool }) => {
+      const silent = options?.silent ?? false;
+      const reqId = reqIdRef.current + 1;
+      reqIdRef.current = reqId;
+
+      if (!stateRef.current) {
+        setLoading(true);
+      } else if (!silent) {
+        setRefreshing(true);
       }
-    }
-  }, [fetchTeamState, workspaceId, agentId, workspaceInfo?.directory]);
+      if (!silent) {
+        setError(null);
+      }
+
+      try {
+        const next = await fetchTeamState({
+          workspaceId,
+          agentId,
+          cwd: workspaceDirectory ?? undefined,
+        });
+        if (reqIdRef.current !== reqId) return;
+        setState(next);
+        setError(null);
+      } catch (err) {
+        if (reqIdRef.current !== reqId) return;
+        if (!stateRef.current || !silent) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        if (reqIdRef.current === reqId) {
+          setLoading(false);
+          setRefreshing(false);
+        }
+      }
+    },
+    [fetchTeamState, workspaceId, agentId, workspaceDirectory],
+  );
 
   useEffect(() => {
-    void loadState();
+    const scopeKey = `${workspaceId}:${agentId ?? ""}`;
+    const scopeChanged = scopeKeyRef.current !== scopeKey;
+    scopeKeyRef.current = scopeKey;
+
+    if (scopeChanged) {
+      stateRef.current = null;
+      setState(null);
+      setLoading(true);
+      void loadState({ silent: false });
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      void loadState({ silent: true });
+    }, PANEL_REFRESH_DEBOUNCE_MS);
+    return () => {
+      clearTimeout(timer);
+    };
   }, [
     loadState,
+    workspaceId,
+    agentId,
     revision,
     settingsRevision,
-    workspaceAgentRefs.length,
-    agentUpdatedAt,
+    workspaceAgentIdsKey,
+    agentDisplaySignature,
   ]);
+
+  const targetCommanderId = agentId ?? state?.activeCommanderId ?? null;
 
   const handleSessionMetadata = useCallback(
     async (enabled: Bool | null) => {
@@ -254,7 +279,7 @@ function TeamPanelView({
             : {}),
         });
         toast.show(t("panel.metadataUpdatedToast"), { variant: "success" });
-        await loadState();
+        await loadState({ silent: true });
       } catch (err) {
         toast.error(
           t("panel.actionFailedToast", {
@@ -274,7 +299,7 @@ function TeamPanelView({
     try {
       await paseo.agents.ref(agentId).reload();
       toast.show(t("panel.reloadedToast"), { variant: "success" });
-      await loadState();
+      await loadState({ silent: true });
     } catch (err) {
       toast.error(
         t("panel.actionFailedToast", {
@@ -290,17 +315,21 @@ function TeamPanelView({
     async (enabled: Bool | null) => {
       setBusyAction(true);
       try {
-        const nextSettings = updateWorkspaceOverride(
-          settingsValues,
-          workspaceId,
-          enabled === null ? null : { enabled },
-        );
-        const ok = await patchTeamSettings({
-          workspaceOverrides: nextSettings.workspaceOverrides,
-        });
+        const ok = await patchTeamSettings((current) => ({
+          workspaceOverrides: updateWorkspaceOverride(
+            current,
+            workspaceId,
+            enabled === null
+              ? null
+              : {
+                  ...current.workspaceOverrides[workspaceId],
+                  enabled,
+                },
+          ).workspaceOverrides,
+        }));
         if (ok) {
           toast.show(t("panel.overrideUpdatedToast"), { variant: "success" });
-          await loadState();
+          await loadState({ silent: true });
         } else {
           toast.error(t("panel.actionFailedToast", { error: "save failed" }));
         }
@@ -314,20 +343,29 @@ function TeamPanelView({
         setBusyAction(false);
       }
     },
-    [settingsValues, workspaceId, toast, t, loadState],
+    [workspaceId, toast, t, loadState],
   );
 
   const handleClearAllSessionOverrides = useCallback(async () => {
-    if (!agentId) return;
+    if (!targetCommanderId) return;
     setBusyAction(true);
     try {
-      await paseo.agents.ref(agentId).setMetadata({
-        [METADATA_KEYS.memberOverrides]: null,
+      const result = await clearSessionOverrides({
+        agentId: targetCommanderId,
+        clearAll: true,
       });
+      if (!result.ok) {
+        toast.error(
+          t("panel.actionFailedToast", {
+            error: result.error ?? "save failed",
+          }),
+        );
+        return;
+      }
       toast.show(t("panel.sessionOverridesClearedToast"), {
         variant: "success",
       });
-      await loadState();
+      await loadState({ silent: true });
     } catch (err) {
       toast.error(
         t("panel.actionFailedToast", {
@@ -337,25 +375,29 @@ function TeamPanelView({
     } finally {
       setBusyAction(false);
     }
-  }, [agentId, paseo, toast, t, loadState]);
+  }, [targetCommanderId, clearSessionOverrides, toast, t, loadState]);
 
   const handleResetSingleSessionOverride = useCallback(
     async (roleId: Str) => {
-      if (!agentId || !state) return;
+      if (!targetCommanderId) return;
       setBusyAction(true);
       try {
-        const remaining = removeSessionMemberOverride(
-          state.sessionMemberOverrides,
+        const result = await clearSessionOverrides({
+          agentId: targetCommanderId,
           roleId,
-        );
-        await paseo.agents.ref(agentId).setMetadata({
-          [METADATA_KEYS.memberOverrides]:
-            serializeOverridesForMetadata(remaining),
         });
+        if (!result.ok) {
+          toast.error(
+            t("panel.actionFailedToast", {
+              error: result.error ?? "save failed",
+            }),
+          );
+          return;
+        }
         toast.show(t("panel.sessionOverrideResetToast", { roleId }), {
           variant: "success",
         });
-        await loadState();
+        await loadState({ silent: true });
       } catch (err) {
         toast.error(
           t("panel.actionFailedToast", {
@@ -366,7 +408,7 @@ function TeamPanelView({
         setBusyAction(false);
       }
     },
-    [agentId, state, paseo, toast, t, loadState],
+    [targetCommanderId, clearSessionOverrides, toast, t, loadState],
   );
 
   const sessionOverrideEntries = useMemo(
@@ -413,8 +455,8 @@ function TeamPanelView({
   const isSessionRunning = effectiveAgentStatus === "running";
 
   const poolBadgePalette = useMemo(
-    () => getPoolBadgePalette(theme.colors.surface0),
-    [theme.colors.surface0],
+    () => getPoolBadgePalette(theme.colors.surface0, theme.colors.foreground),
+    [theme.colors.surface0, theme.colors.foreground],
   );
 
   const styles = useMemo(
@@ -631,6 +673,91 @@ function TeamPanelView({
     [theme, layout.compact, poolBadgePalette],
   );
 
+  const renderMemberCard = (member: TeamMember, isOptional: Bool) => {
+    const resolved = resolvedByMemberId.get(member.id);
+    const isFallback =
+      resolved?.status === "fallback-host" ||
+      resolved?.status === "fallback-caller";
+    const poolSpecs = getPanelMemberPoolSpecs(member, resolved);
+
+    return (
+      <View key={member.id} style={styles.itemCard}>
+        <View style={styles.itemTitleRow}>
+          <Text style={styles.itemTitle}>{member.name}</Text>
+          <View
+            style={[
+              styles.pillBadge,
+              isOptional ? styles.pillDisabled : styles.pillEnabled,
+            ]}
+          >
+            <Text
+              style={isOptional ? styles.pillTextMuted : styles.pillTextSuccess}
+            >
+              {member.roleId}
+            </Text>
+          </View>
+          {resolved?.overriddenInSession ? (
+            <View style={[styles.pillBadge, styles.pillAccent]}>
+              <Text style={styles.pillTextAccent}>
+                {t("panel.sessionOverrideBadge")}
+              </Text>
+            </View>
+          ) : null}
+          {poolSpecs.length >= 2 ? (
+            <View style={[styles.pillBadge, styles.pillPool]}>
+              <Text style={styles.pillTextPool}>
+                {t("panel.poolCountBadge", {
+                  count: poolSpecs.length,
+                })}
+              </Text>
+            </View>
+          ) : null}
+          {resolved?.status === "auto-matched" ? (
+            <View style={[styles.pillBadge, styles.pillAccent]}>
+              <Text style={styles.pillTextAccent}>{t("panel.autoBadge")}</Text>
+            </View>
+          ) : isFallback ? (
+            <View style={[styles.pillBadge, styles.pillWarning]}>
+              <Text style={styles.pillTextWarning}>
+                {t("panel.fallbackBadge")}
+              </Text>
+            </View>
+          ) : null}
+        </View>
+        {poolSpecs.length > 0 ? (
+          <ModelPoolPillsList
+            specs={poolSpecs}
+            theme={theme}
+            compact={layout.compact}
+            locale={locale}
+            primaryLabel={t("settings.members.primaryRankLabel")}
+            candidateLabel={(index) =>
+              t("settings.members.candidateRankLabel", { index })
+            }
+            muted={isOptional}
+          />
+        ) : (
+          <Text style={isOptional ? styles.mutedText : styles.infoLine}>
+            {t("panel.autoUnresolvedHint")}
+          </Text>
+        )}
+        {isFallback && resolved ? (
+          <Text style={styles.warningText}>
+            {t("panel.fallbackHint", {
+              configured: formatProviderModel(
+                resolved.configuredProvider,
+                resolved.configuredModel,
+              ),
+            })}
+          </Text>
+        ) : null}
+        {!isOptional && member.responsibilities.trim() ? (
+          <Text style={styles.mutedText}>{member.responsibilities.trim()}</Text>
+        ) : null}
+      </View>
+    );
+  };
+
   if (loading && !state) {
     return (
       <View style={styles.screen}>
@@ -678,16 +805,16 @@ function TeamPanelView({
               color={theme.colors.foreground}
             />
             <Text style={styles.titleText}>
-              {workspaceInfo?.name ??
+              {workspaceName ??
                 (agentId ? t("panel.title") : t("panel.workspaceTitle"))}
             </Text>
           </View>
           <View style={styles.headerActions}>
             <Pressable
               accessibilityRole="button"
-              disabled={loading}
-              onPress={() => void loadState()}
-              style={[styles.btn, loading ? styles.btnDisabled : null]}
+              disabled={refreshing}
+              onPress={() => void loadState({ silent: false })}
+              style={[styles.btn, refreshing ? styles.btnDisabled : null]}
             >
               <Icon name="RefreshCw" size={13} color={theme.colors.foreground} />
               <Text style={styles.btnText}>{t("panel.refreshAction")}</Text>
@@ -907,7 +1034,7 @@ function TeamPanelView({
                   count: sessionOverrideEntries.length,
                 })}
               </Text>
-              {agentId ? (
+              {targetCommanderId ? (
                 <Pressable
                   accessibilityRole="button"
                   disabled={busyAction}
@@ -937,7 +1064,7 @@ function TeamPanelView({
                       {formatSessionOverrideTarget(override, locale)}
                     </Text>
                   </View>
-                  {agentId ? (
+                  {targetCommanderId ? (
                     <Pressable
                       accessibilityRole="button"
                       disabled={busyAction}
@@ -967,83 +1094,7 @@ function TeamPanelView({
           <Text style={styles.mutedText}>{t("panel.noMembers")}</Text>
         ) : (
           <View style={styles.listGap}>
-            {activeMembers.map((member) => {
-              const resolved = resolvedByMemberId.get(member.id);
-              const isFallback =
-                resolved?.status === "fallback-host" ||
-                resolved?.status === "fallback-caller";
-              const poolSpecs = getPanelMemberPoolSpecs(member, resolved);
-              return (
-                <View key={member.id} style={styles.itemCard}>
-                  <View style={styles.itemTitleRow}>
-                    <Text style={styles.itemTitle}>{member.name}</Text>
-                    <View style={[styles.pillBadge, styles.pillEnabled]}>
-                      <Text style={styles.pillTextSuccess}>{member.roleId}</Text>
-                    </View>
-                    {resolved?.overriddenInSession ? (
-                      <View style={[styles.pillBadge, styles.pillAccent]}>
-                        <Text style={styles.pillTextAccent}>
-                          {t("panel.sessionOverrideBadge")}
-                        </Text>
-                      </View>
-                    ) : null}
-                    {poolSpecs.length >= 2 ? (
-                      <View style={[styles.pillBadge, styles.pillPool]}>
-                        <Text style={styles.pillTextPool}>
-                          {t("panel.poolCountBadge", {
-                            count: poolSpecs.length,
-                          })}
-                        </Text>
-                      </View>
-                    ) : null}
-                    {resolved?.status === "auto-matched" ? (
-                      <View style={[styles.pillBadge, styles.pillAccent]}>
-                        <Text style={styles.pillTextAccent}>
-                          {t("panel.autoBadge")}
-                        </Text>
-                      </View>
-                    ) : isFallback ? (
-                      <View style={[styles.pillBadge, styles.pillWarning]}>
-                        <Text style={styles.pillTextWarning}>
-                          {t("panel.fallbackBadge")}
-                        </Text>
-                      </View>
-                    ) : null}
-                  </View>
-                  {poolSpecs.length > 0 ? (
-                    <ModelPoolPillsList
-                      specs={poolSpecs}
-                      theme={theme}
-                      compact={layout.compact}
-                      locale={locale}
-                      primaryLabel={t("settings.members.primaryRankLabel")}
-                      candidateLabel={(index) =>
-                        t("settings.members.candidateRankLabel", { index })
-                      }
-                    />
-                  ) : (
-                    <Text style={styles.infoLine}>
-                      {t("panel.autoUnresolvedHint")}
-                    </Text>
-                  )}
-                  {isFallback && resolved ? (
-                    <Text style={styles.warningText}>
-                      {t("panel.fallbackHint", {
-                        configured: formatProviderModel(
-                          resolved.configuredProvider,
-                          resolved.configuredModel,
-                        ),
-                      })}
-                    </Text>
-                  ) : null}
-                  {member.responsibilities.trim() ? (
-                    <Text style={styles.mutedText}>
-                      {member.responsibilities.trim()}
-                    </Text>
-                  ) : null}
-                </View>
-              );
-            })}
+            {activeMembers.map((member) => renderMemberCard(member, false))}
           </View>
         )}
 
@@ -1055,79 +1106,7 @@ function TeamPanelView({
               })}
             </Text>
             <View style={styles.listGap}>
-              {optionalMembers.map((member) => {
-                const resolved = resolvedByMemberId.get(member.id);
-                const isFallback =
-                  resolved?.status === "fallback-host" ||
-                  resolved?.status === "fallback-caller";
-                const poolSpecs = getPanelMemberPoolSpecs(member, resolved);
-                return (
-                  <View key={member.id} style={styles.itemCard}>
-                    <View style={styles.itemTitleRow}>
-                      <Text style={styles.itemTitle}>{member.name}</Text>
-                      <View style={[styles.pillBadge, styles.pillDisabled]}>
-                        <Text style={styles.pillTextMuted}>{member.roleId}</Text>
-                      </View>
-                      {resolved?.overriddenInSession ? (
-                        <View style={[styles.pillBadge, styles.pillAccent]}>
-                          <Text style={styles.pillTextAccent}>
-                            {t("panel.sessionOverrideBadge")}
-                          </Text>
-                        </View>
-                      ) : null}
-                      {poolSpecs.length >= 2 ? (
-                        <View style={[styles.pillBadge, styles.pillPool]}>
-                          <Text style={styles.pillTextPool}>
-                            {t("panel.poolCountBadge", {
-                              count: poolSpecs.length,
-                            })}
-                          </Text>
-                        </View>
-                      ) : null}
-                      {resolved?.status === "auto-matched" ? (
-                        <View style={[styles.pillBadge, styles.pillAccent]}>
-                          <Text style={styles.pillTextAccent}>
-                            {t("panel.autoBadge")}
-                          </Text>
-                        </View>
-                      ) : isFallback ? (
-                        <View style={[styles.pillBadge, styles.pillWarning]}>
-                          <Text style={styles.pillTextWarning}>
-                            {t("panel.fallbackBadge")}
-                          </Text>
-                        </View>
-                      ) : null}
-                    </View>
-                    {poolSpecs.length > 0 ? (
-                      <ModelPoolPillsList
-                        specs={poolSpecs}
-                        theme={theme}
-                        compact={layout.compact}
-                        locale={locale}
-                        primaryLabel={t("settings.members.primaryRankLabel")}
-                        candidateLabel={(index) =>
-                          t("settings.members.candidateRankLabel", { index })
-                        }
-                        muted={true}
-                      />
-                    ) : (
-                      <Text style={styles.mutedText}>
-                        {t("panel.autoUnresolvedHint")}
-                      </Text>
-                    )}
-                    {isFallback && resolved ? (
-                      <Text style={styles.warningText}>
-                        {t("panel.fallbackHint", {
-                          configured: formatProviderModel(
-                            resolved.configuredProvider,
-                            resolved.configuredModel,
-                          ),
-                        })}
-                      </Text>
-                    ) : null}
-                  </View>
-                );
-              })}
+              {optionalMembers.map((member) => renderMemberCard(member, true))}
             </View>
           </>
         ) : null}
@@ -1277,17 +1256,30 @@ export function TeamAgentPanel({
   layout,
   navigation,
 }: PluginAgentPanelProps) {
-  const agentSnapshot = useAgent(params.agentId, (agent) => ({
-    status: agent.status,
-    updatedAt: agent.updatedAt,
-  }));
+  const agentStatus = useAgent(params.agentId, (agent) => agent.status);
+  const agentDisplaySignature = useAgent(params.agentId, (agent) => {
+    const meta = agent.metadata;
+    const enabled = meta[METADATA_KEYS.teamEnabled];
+    const preset = meta[METADATA_KEYS.presetId];
+    const overrides = meta[METADATA_KEYS.memberOverrides];
+    return [
+      agent.status,
+      agent.provider,
+      agent.model ?? "",
+      agent.currentModeId ?? "",
+      agent.thinkingOptionId ?? "",
+      String(enabled ?? ""),
+      String(preset ?? ""),
+      overrides ? JSON.stringify(overrides) : "",
+    ].join("|");
+  });
 
   return (
     <TeamPanelView
       workspaceId={workspaceId}
       agentId={params.agentId}
-      agentStatus={agentSnapshot?.status ?? null}
-      agentUpdatedAt={agentSnapshot?.updatedAt ?? null}
+      agentStatus={agentStatus}
+      agentDisplaySignature={agentDisplaySignature}
       revision={revision}
       theme={theme}
       layout={layout}

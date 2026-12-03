@@ -1,5 +1,5 @@
 import {
-  isHighCostModelId,
+  pickCatalogDefaultModel,
   resolvePresetMembers,
   type ResolvedTeamMember,
 } from "../shared/catalog-defaults.ts";
@@ -61,6 +61,7 @@ export function isValidRoleId(roleId: Str): Bool {
 export function encodeComposerTeamValue(
   metadata: MetadataMap | null | undefined,
   presets: readonly TeamPreset[],
+  fallbackPresetId?: Str | null,
 ): ComposerTeamValue {
   const enabled = metadata?.[METADATA_KEYS.teamEnabled];
   const rawPresetId = metadata?.[METADATA_KEYS.presetId];
@@ -73,6 +74,14 @@ export function encodeComposerTeamValue(
   if (enabled === true) {
     if (presetId && presets.some((item) => item.id === presetId)) {
       return `${COMPOSER_PRESET_PREFIX}${presetId}`;
+    }
+    const normalizedFallback =
+      typeof fallbackPresetId === "string" ? fallbackPresetId.trim() : "";
+    if (
+      normalizedFallback &&
+      presets.some((item) => item.id === normalizedFallback)
+    ) {
+      return `${COMPOSER_PRESET_PREFIX}${normalizedFallback}`;
     }
     if (presets.length > 0) {
       return `${COMPOSER_PRESET_PREFIX}${presets[0].id}`;
@@ -305,10 +314,21 @@ export function deletePreset(
     settings.defaultPresetId === presetId || !remaining.some((item) => item.id === settings.defaultPresetId)
       ? remaining[0].id
       : settings.defaultPresetId;
+  const nextWorkspaceOverrides: Record<Str, WorkspaceOverride> = {};
+  for (const [workspaceId, override] of Object.entries(settings.workspaceOverrides)) {
+    if (override.presetId === presetId) {
+      if (override.enabled !== undefined) {
+        nextWorkspaceOverrides[workspaceId] = { enabled: override.enabled };
+      }
+    } else {
+      nextWorkspaceOverrides[workspaceId] = override;
+    }
+  }
   return {
     ...settings,
     presets: remaining,
     defaultPresetId: nextDefault,
+    workspaceOverrides: nextWorkspaceOverrides,
   };
 }
 
@@ -593,42 +613,179 @@ export function resolveProviderBrandKey(provider: Str): Str {
   return normalized;
 }
 
-export function isDarkSurfaceColor(color: Str): Bool {
-  const trimmed = color.trim();
-  if (!trimmed) return false;
+function parseRgbChannel(token: Str): number | null {
+  const trimmed = token.trim();
+  if (!trimmed) return null;
+  if (trimmed.endsWith("%")) {
+    const pct = Number(trimmed.slice(0, -1));
+    if (!Number.isFinite(pct) || pct < 0 || pct > 100) return null;
+    return Math.round((pct / 100) * 255);
+  }
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num < 0 || num > 255) return null;
+  return num;
+}
 
-  let r: number;
-  let g: number;
-  let b: number;
+function parseAlphaToken(token: Str): Bool {
+  const trimmed = token.trim();
+  if (!trimmed) return false;
+  if (trimmed.endsWith("%")) {
+    const pct = Number(trimmed.slice(0, -1));
+    return Number.isFinite(pct) && pct >= 0 && pct <= 100;
+  }
+  const num = Number(trimmed);
+  return Number.isFinite(num) && num >= 0 && num <= 1;
+}
+
+function parseHueDegrees(token: Str): number | null {
+  const match = /^([+-]?(?:\d+(?:\.\d+)?|\.\d+))(deg|rad|grad|turn)?$/i.exec(
+    token.trim(),
+  );
+  if (!match) return null;
+  const raw = Number(match[1]);
+  if (!Number.isFinite(raw)) return null;
+  const unit = (match[2] ?? "deg").toLowerCase();
+  if (unit === "turn") return raw * 360;
+  if (unit === "rad") return (raw * 180) / Math.PI;
+  if (unit === "grad") return raw * 0.9;
+  return raw;
+}
+
+function parsePercentToken(token: Str): number | null {
+  const match = /^([+-]?(?:\d+(?:\.\d+)?|\.\d+))%$/.exec(token.trim());
+  if (!match) return null;
+  const pct = Number(match[1]);
+  if (!Number.isFinite(pct) || pct < 0 || pct > 100) return null;
+  return pct;
+}
+
+function hslToRgb(
+  hueDeg: number,
+  satPct: number,
+  lightPct: number,
+): readonly [number, number, number] {
+  const h = ((hueDeg % 360) + 360) % 360;
+  const s = satPct / 100;
+  const l = lightPct / 100;
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = l - c / 2;
+  let r1 = 0;
+  let g1 = 0;
+  let b1 = 0;
+  if (h < 60) {
+    r1 = c;
+    g1 = x;
+  } else if (h < 120) {
+    r1 = x;
+    g1 = c;
+  } else if (h < 180) {
+    g1 = c;
+    b1 = x;
+  } else if (h < 240) {
+    g1 = x;
+    b1 = c;
+  } else if (h < 300) {
+    r1 = x;
+    b1 = c;
+  } else {
+    r1 = c;
+    b1 = x;
+  }
+  return [
+    Math.round((r1 + m) * 255),
+    Math.round((g1 + m) * 255),
+    Math.round((b1 + m) * 255),
+  ];
+}
+
+function parseCssColorToRgb(
+  color: Str,
+): readonly [number, number, number] | null {
+  const trimmed = color.trim();
+  if (!trimmed) return null;
 
   if (trimmed.startsWith("#")) {
     const hex = trimmed.slice(1);
-    if (!/^[0-9a-fA-F]+$/.test(hex)) return false;
+    if (!/^[0-9a-fA-F]+$/.test(hex)) return null;
     if (hex.length === 3 || hex.length === 4) {
-      r = Number.parseInt(hex[0] + hex[0], 16);
-      g = Number.parseInt(hex[1] + hex[1], 16);
-      b = Number.parseInt(hex[2] + hex[2], 16);
-    } else if (hex.length === 6 || hex.length === 8) {
-      r = Number.parseInt(hex.slice(0, 2), 16);
-      g = Number.parseInt(hex.slice(2, 4), 16);
-      b = Number.parseInt(hex.slice(4, 6), 16);
-    } else {
-      return false;
+      return [
+        Number.parseInt(hex[0] + hex[0], 16),
+        Number.parseInt(hex[1] + hex[1], 16),
+        Number.parseInt(hex[2] + hex[2], 16),
+      ];
     }
-  } else {
-    const match =
-      /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*(?:\d+(?:\.\d+)?|\.\d+))?\s*\)$/i.exec(
-        trimmed,
-      );
-    if (!match) return false;
-    r = Number.parseInt(match[1], 10);
-    g = Number.parseInt(match[2], 10);
-    b = Number.parseInt(match[3], 10);
-    if (r > 255 || g > 255 || b > 255) return false;
+    if (hex.length === 6 || hex.length === 8) {
+      return [
+        Number.parseInt(hex.slice(0, 2), 16),
+        Number.parseInt(hex.slice(2, 4), 16),
+        Number.parseInt(hex.slice(4, 6), 16),
+      ];
+    }
+    return null;
   }
 
-  const luminance = (r * 299 + g * 587 + b * 114) / 1000;
-  return luminance < 128;
+  const fnMatch = /^(rgba?|hsla?)\(\s*([^()]+?)\s*\)$/i.exec(trimmed);
+  if (!fnMatch) return null;
+  const fnName = fnMatch[1].toLowerCase();
+  const body = fnMatch[2].trim();
+  if (!body) return null;
+
+  let parts: Str[];
+  let alphaToken: Str | null = null;
+
+  if (body.includes(",")) {
+    if (body.includes("/")) return null;
+    const commaParts = body.split(",").map((part) => part.trim());
+    if (commaParts.length !== 3 && commaParts.length !== 4) return null;
+    parts = commaParts.slice(0, 3);
+    if (commaParts.length === 4) alphaToken = commaParts[3];
+  } else {
+    const slashParts = body.split("/").map((part) => part.trim());
+    if (slashParts.length > 2) return null;
+    const spaceParts = slashParts[0].split(/\s+/).filter(Boolean);
+    if (spaceParts.length !== 3) return null;
+    parts = spaceParts;
+    if (slashParts.length === 2) alphaToken = slashParts[1];
+  }
+
+  if (alphaToken !== null && !parseAlphaToken(alphaToken)) {
+    return null;
+  }
+
+  if (fnName === "rgb" || fnName === "rgba") {
+    const r = parseRgbChannel(parts[0]);
+    const g = parseRgbChannel(parts[1]);
+    const b = parseRgbChannel(parts[2]);
+    if (r === null || g === null || b === null) return null;
+    return [r, g, b];
+  }
+
+  const h = parseHueDegrees(parts[0]);
+  const s = parsePercentToken(parts[1]);
+  const l = parsePercentToken(parts[2]);
+  if (h === null || s === null || l === null) return null;
+  return hslToRgb(h, s, l);
+}
+
+function computeColorLuminance(rgb: readonly [number, number, number]): number {
+  return (rgb[0] * 299 + rgb[1] * 587 + rgb[2] * 114) / 1000;
+}
+
+export function isDarkSurfaceColor(
+  color: Str,
+  foregroundColor?: Str | null,
+): Bool {
+  const surfaceRgb = parseCssColorToRgb(color);
+  if (!surfaceRgb) return false;
+  const surfaceLum = computeColorLuminance(surfaceRgb);
+  if (typeof foregroundColor === "string" && foregroundColor.trim()) {
+    const fgRgb = parseCssColorToRgb(foregroundColor);
+    if (fgRgb) {
+      return surfaceLum < computeColorLuminance(fgRgb);
+    }
+  }
+  return surfaceLum < 128;
 }
 
 function classifyThinkingTier(thinkingId: Str): ThinkingPillTier {
@@ -748,14 +905,15 @@ function pickCandidateModelFromEntry(
   usedPairs: ReadonlySet<Str>,
 ): ProviderCatalogModel | null {
   const providerKey = entry.provider.trim().toLowerCase();
-  const candidates = entry.models.filter(
-    (model) =>
-      model.isSelectable !== false &&
-      !isHighCostModelId(model.id) &&
-      !usedPairs.has(`${providerKey}/${model.id.trim()}`),
+  const unusedModels = entry.models.filter(
+    (model) => !usedPairs.has(`${providerKey}/${model.id.trim()}`),
   );
-  if (candidates.length === 0) return null;
-  return candidates.find((model) => model.isDefault) ?? candidates[0];
+  return (
+    pickCatalogDefaultModel(
+      { provider: entry.provider, models: unusedModels },
+      { excludeHighCost: true },
+    ) ?? null
+  );
 }
 
 function buildCandidateSpecFromCatalog(
@@ -922,6 +1080,85 @@ export function formatSessionOverrideTarget(
     },
     locale,
   );
+}
+
+export type PresetTextFieldKey =
+  | "name"
+  | "description"
+  | "commanderExtraInstructions";
+
+export interface PresetTextFieldPatch {
+  readonly presetId: Str;
+  readonly field: PresetTextFieldKey;
+  readonly value: Str;
+}
+
+export function applyPresetTextFieldPatches(
+  base: TeamSettingsValues,
+  patches: readonly PresetTextFieldPatch[],
+): TeamSettingsValues {
+  if (patches.length === 0) return base;
+  let nextPresets = base.presets;
+  for (const patch of patches) {
+    nextPresets = updatePreset(nextPresets, patch.presetId, {
+      [patch.field]: patch.value,
+    });
+  }
+  return {
+    ...base,
+    presets: nextPresets,
+  };
+}
+
+export interface ManualPoolAvailabilitySummary {
+  readonly unavailableIndices: readonly number[];
+  readonly unavailableLabels: readonly Str[];
+  readonly primaryPromoted: Bool;
+  readonly activeSpec: MemberConfigSummaryInput | null;
+}
+
+export function inspectManualPoolAvailability(
+  configuredSpecs: readonly MemberModelSpec[],
+  resolved: ResolvedTeamMember | undefined,
+  hasCatalog: Bool,
+): ManualPoolAvailabilitySummary | null {
+  if (
+    !hasCatalog ||
+    configuredSpecs.length <= 1 ||
+    !resolved ||
+    resolved.status !== "explicit"
+  ) {
+    return null;
+  }
+
+  const readyKeys = new Set(
+    resolved.resolvedPool.map(
+      (spec) => `${spec.provider.trim().toLowerCase()}/${spec.model.trim()}`,
+    ),
+  );
+  const unavailableIndices: number[] = [];
+  const unavailableLabels: Str[] = [];
+
+  for (let i = 0; i < configuredSpecs.length; i += 1) {
+    const spec = configuredSpecs[i];
+    const key = `${spec.provider.trim().toLowerCase()}/${spec.model.trim()}`;
+    if (!readyKeys.has(key)) {
+      unavailableIndices.push(i);
+      unavailableLabels.push(formatProviderModel(spec.provider, spec.model));
+    }
+  }
+
+  if (unavailableIndices.length === 0) {
+    return null;
+  }
+
+  const activeSpec = resolved.resolvedPool[0] ?? null;
+  return {
+    unavailableIndices,
+    unavailableLabels,
+    primaryPromoted: unavailableIndices.includes(0) && activeSpec !== null,
+    activeSpec,
+  };
 }
 
 export function updateWorkspaceOverride(

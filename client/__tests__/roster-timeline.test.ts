@@ -331,6 +331,25 @@ describe("roster snapshot grouping and summary helpers", () => {
     assert.equal(failedState.kind, "failed");
     assert.equal(getHeaderSummaryTone(failedState), "statusDanger");
 
+    // Even when the user manually views the current live roster, failed/canceled headers stay protected
+    const failedWithManualSnapshot = describeRosterCardHeaderState({
+      status: "failed",
+      snapshot,
+      hasEmbeddedText: false,
+      hasError: false,
+    });
+    assert.equal(failedWithManualSnapshot.kind, "failed");
+    assert.equal(getHeaderSummaryTone(failedWithManualSnapshot), "statusDanger");
+
+    const canceledWithSnapshot = describeRosterCardHeaderState({
+      status: "canceled",
+      snapshot,
+      hasEmbeddedText: false,
+      hasError: false,
+    });
+    assert.equal(canceledWithSnapshot.kind, "canceled");
+    assert.equal(getHeaderSummaryTone(canceledWithSnapshot), "foregroundMuted");
+
     const lazyState = describeRosterCardHeaderState({
       status: "completed",
       snapshot: null,
@@ -448,6 +467,15 @@ describe("status tones, config formatting, timestamps, and auto-fetch guard", ()
         embeddedSnapshot: null,
         embeddedText: null,
         errorText: "boom",
+      }),
+      false,
+    );
+    assert.equal(
+      shouldAutoFetchRosterDetail({
+        status: "failed",
+        embeddedSnapshot: null,
+        embeddedText: null,
+        errorText: null,
       }),
       false,
     );

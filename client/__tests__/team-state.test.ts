@@ -14,6 +14,7 @@ import {
 } from "../../shared/settings.ts";
 import {
   addExcludedDirectory,
+  applyPresetTextFieldPatches,
   applyResolvedFallbackToMember,
   buildComposerMetadataPatch,
   buildModelSpecPills,
@@ -30,6 +31,7 @@ import {
   formatSessionOverrideTarget,
   hasDuplicatePoolModel,
   hasExcludedDirectory,
+  inspectManualPoolAvailability,
   isDarkSurfaceColor,
   isValidRoleId,
   localizeModeLabel,
@@ -84,7 +86,32 @@ describe("composer metadata encoding and patches", () => {
     );
   });
 
-  it("falls back to first preset when enabled is true and presetId is unknown", () => {
+  it("falls back to fallbackPresetId before presets[0] when enabled is true and presetId is omitted or unknown", () => {
+    const { presets: multiPresets, created } = createNewPreset(
+      presets,
+      "Mobile Squad",
+    );
+    assert.equal(
+      encodeComposerTeamValue(
+        {
+          [METADATA_KEYS.teamEnabled]: true,
+        },
+        multiPresets,
+        created.id,
+      ),
+      `preset:${created.id}`,
+    );
+    assert.equal(
+      encodeComposerTeamValue(
+        {
+          [METADATA_KEYS.teamEnabled]: true,
+          [METADATA_KEYS.presetId]: "non-existent",
+        },
+        multiPresets,
+        created.id,
+      ),
+      `preset:${created.id}`,
+    );
     assert.equal(
       encodeComposerTeamValue(
         {
@@ -192,16 +219,57 @@ describe("preset and member draft mutations", () => {
     assert.equal(updated.find((p) => p.id === createdRes.created.id)?.commanderNoDirectEdit, false);
 
     // Deleting the default preset shifts defaultPresetId to the first remaining preset
+    // and cleans up orphan workspaceOverrides referencing the deleted preset
     const afterDeleteDefault = deletePreset(
-      { ...DEFAULT_TEAM_SETTINGS, presets: createdRes.presets, defaultPresetId: "default-fullstack" },
+      {
+        ...DEFAULT_TEAM_SETTINGS,
+        presets: createdRes.presets,
+        defaultPresetId: "default-fullstack",
+        workspaceOverrides: {
+          "ws-only-preset": { presetId: "default-fullstack" },
+          "ws-enabled-and-preset": { enabled: true, presetId: "default-fullstack" },
+          "ws-other-preset": { enabled: true, presetId: createdRes.created.id },
+        },
+      },
       "default-fullstack",
     );
     assert.equal(afterDeleteDefault.presets.length, 1);
     assert.equal(afterDeleteDefault.defaultPresetId, createdRes.created.id);
+    assert.deepEqual(afterDeleteDefault.workspaceOverrides, {
+      "ws-enabled-and-preset": { enabled: true },
+      "ws-other-preset": { enabled: true, presetId: createdRes.created.id },
+    });
 
     // Cannot delete the last remaining preset
     const afterRefusedDelete = deletePreset(afterDeleteDefault, createdRes.created.id);
     assert.equal(afterRefusedDelete.presets.length, 1);
+  });
+
+  it("replays dirty preset text field patches onto newer remote settings without clobbering non-dirty fields", () => {
+    const remoteUpdated = {
+      ...DEFAULT_TEAM_SETTINGS,
+      enabled: false,
+      workspaceOverrides: { "ws-mobile": { enabled: false } },
+    };
+    const replayed = applyPresetTextFieldPatches(remoteUpdated, [
+      {
+        presetId: "default-fullstack",
+        field: "description",
+        value: "Updated description while phone toggled master switch",
+      },
+      {
+        presetId: "default-fullstack",
+        field: "commanderExtraInstructions",
+        value: "Always run unit tests",
+      },
+    ]);
+    assert.equal(replayed.enabled, false);
+    assert.deepEqual(replayed.workspaceOverrides, { "ws-mobile": { enabled: false } });
+    assert.equal(
+      replayed.presets[0].description,
+      "Updated description while phone toggled master switch",
+    );
+    assert.equal(replayed.presets[0].commanderExtraInstructions, "Always run unit tests");
   });
 
   it("upserts, toggles, deletes, validates, and formats members", () => {
@@ -669,17 +737,32 @@ describe("semantic model spec pills and model pool helpers", () => {
     assert.equal(isDarkSurfaceColor("#1e1e2eff"), true);
     assert.equal(isDarkSurfaceColor("rgb(18, 22, 28)"), true);
     assert.equal(isDarkSurfaceColor("rgba(15, 23, 42, 0.9)"), true);
+    assert.equal(isDarkSurfaceColor("rgb(18 22 28)"), true);
+    assert.equal(isDarkSurfaceColor("rgba(15 23 42 / 0.9)"), true);
+    assert.equal(isDarkSurfaceColor("hsl(220, 30%, 14%)"), true);
+    assert.equal(isDarkSurfaceColor("hsla(220, 30%, 14%, 0.85)"), true);
+    assert.equal(isDarkSurfaceColor("hsl(220deg 30% 14% / 90%)"), true);
 
     assert.equal(isDarkSurfaceColor("#fff"), false);
     assert.equal(isDarkSurfaceColor("#FFFFFF"), false);
     assert.equal(isDarkSurfaceColor("#F8FAFCFF"), false);
     assert.equal(isDarkSurfaceColor("rgb(248, 250, 252)"), false);
     assert.equal(isDarkSurfaceColor("rgba(255, 255, 255, 1)"), false);
+    assert.equal(isDarkSurfaceColor("rgb(248 250 252 / 1)"), false);
+    assert.equal(isDarkSurfaceColor("hsl(210, 40%, 96%)"), false);
+    assert.equal(isDarkSurfaceColor("hsl(0.5turn 20% 92% / 1)"), false);
+
+    // Optional foreground color comparison refines mid-tone third-party themes
+    assert.equal(isDarkSurfaceColor("#888888", "#F8FAFC"), true);
+    assert.equal(isDarkSurfaceColor("#888888", "#111827"), false);
+    assert.equal(isDarkSurfaceColor("hsl(30 10% 52%)", "hsl(30 10% 95%)"), true);
+    assert.equal(isDarkSurfaceColor("hsl(30 10% 52%)", "hsl(30 10% 12%)"), false);
 
     assert.equal(isDarkSurfaceColor(""), false);
     assert.equal(isDarkSurfaceColor("transparent"), false);
     assert.equal(isDarkSurfaceColor("#zzzzzz"), false);
     assert.equal(isDarkSurfaceColor("rgb(999, 0, 0)"), false);
+    assert.equal(isDarkSurfaceColor("hsl(220, 120%, 50%)"), false);
   });
 
   it("promotes, removes, and deduplicates model pool slots safely", () => {
@@ -847,6 +930,97 @@ describe("semantic model spec pills and model pool helpers", () => {
       { provider: "antigravity", model: "gemini-4-carbon" },
     ]);
     assert.equal(exhausted, null);
+
+    // Filters retired gemini-3.8-flash and non-native Antigravity models via pickCatalogDefaultModel
+    const antigravityFilteredCatalog: ProviderCatalogEntry[] = [
+      {
+        provider: "antigravity",
+        label: "Antigravity",
+        enabled: true,
+        status: "ready",
+        defaultModeId: "auto",
+        modes: [],
+        models: [
+          { id: "claude-sonnet-4-5", label: "Claude Sonnet", isDefault: true, thinkingOptions: [] },
+          { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash", thinkingOptions: [] },
+          { id: "gemini-4-neon", label: "Gemini 4 Neon", thinkingOptions: [] },
+        ],
+        controls: [],
+      },
+    ];
+    const nativeCandidate = findNextCandidateSpec(antigravityFilteredCatalog, []);
+    assert.equal(nativeCandidate?.provider, "antigravity");
+    assert.equal(nativeCandidate?.model, "gemini-4-neon");
+  });
+
+  it("detects unavailable slots and active primary promotion in manual multi-model pools", () => {
+    const hostCatalog: ProviderCatalogEntry[] = [
+      {
+        provider: "antigravity",
+        label: "Antigravity",
+        enabled: true,
+        status: "ready",
+        defaultModeId: "auto",
+        modes: [],
+        models: [
+          {
+            id: "gemini-4-carbon",
+            label: "Carbon",
+            isDefault: true,
+            thinkingOptions: [{ id: "high", label: "High" }],
+          },
+        ],
+        controls: [],
+      },
+    ];
+
+    const manualPreset = TeamPresetSchema.parse({
+      ...DEFAULT_TEAM_SETTINGS.presets[0],
+      members: [
+        {
+          id: "advisor",
+          roleId: "advisor",
+          name: "Advisor",
+          enabled: true,
+          provider: "codex",
+          model: "auto/gpt-6.2-astra",
+          thinkingOptionId: "xhigh",
+          modeId: "",
+          features: {},
+          additionalModels: [
+            {
+              provider: "antigravity",
+              model: "gemini-4-carbon",
+              thinkingOptionId: "high",
+              modeId: "",
+              features: {},
+            },
+          ],
+        },
+      ],
+    });
+    const { resolved } = resolvePresetMembers(manualPreset, hostCatalog);
+    const configuredSpecs = [
+      {
+        provider: manualPreset.members[0].provider,
+        model: manualPreset.members[0].model,
+        thinkingOptionId: manualPreset.members[0].thinkingOptionId,
+        modeId: manualPreset.members[0].modeId,
+        features: manualPreset.members[0].features,
+      },
+      ...manualPreset.members[0].additionalModels,
+    ];
+    const summary = inspectManualPoolAvailability(
+      configuredSpecs,
+      resolved[0],
+      true,
+    );
+    assert.ok(summary !== null);
+    assert.deepEqual(summary.unavailableIndices, [0]);
+    assert.deepEqual(summary.unavailableLabels, ["codex/auto/gpt-6.2-astra"]);
+    assert.equal(summary.primaryPromoted, true);
+    assert.equal(summary.activeSpec?.provider, "antigravity");
+    assert.equal(summary.activeSpec?.model, "gemini-4-carbon");
   });
 
   it("locks advisor dual-model pool to host defaults and clears additionalModels when resetting all to auto", () => {

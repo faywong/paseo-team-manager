@@ -1,13 +1,13 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
-  getProviderCatalogRpc, getProviderControlsRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc,
+  clearSessionOverridesRpc, getProviderCatalogRpc, getProviderControlsRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc,
   ProviderCatalogEntrySchema, ProviderCatalogControlSchema,
-  type ProviderCatalogInput, type ProviderCatalogOutput, type ProviderControlsInput, type ProviderControlsOutput,
+  type ProviderCatalogEntry, type ProviderCatalogInput, type ProviderCatalogOutput, type ProviderControlsInput, type ProviderControlsOutput,
   type WorkspaceTeamStateInput, type WorkspaceTeamStateOutput,
   type PreviewCommanderPromptInput, type PreviewCommanderPromptOutput,
   type RosterCallDetailInput, type RosterCallDetailOutput,
 } from "../shared/contracts.ts";
-import { resolvePresetMembers, summarizeResolvedMember } from "../shared/catalog-defaults.ts";
+import { pickCatalogDefaultModel, resolvePresetMembers, summarizeResolvedMember } from "../shared/catalog-defaults.ts";
 import { resolveEffectiveTeamConfig } from "../shared/policy.ts";
 import { buildCommanderPrompt, buildSubagentRolePrompt } from "../shared/prompt-builder.ts";
 import { formatToolCallErrorText, RosterSnapshotSchema } from "../shared/roster-timeline.ts";
@@ -15,18 +15,14 @@ import { FeatureValueSchema, formatProviderModel, METADATA_KEYS, type TeamSettin
 import type { ProviderCatalogCache } from "./provider-catalog-cache.ts";
 import type { RosterHistory } from "./roster-history.ts";
 import type { createSettingsCache } from "./settings-cache.ts";
-import { listWorkspaceAgents, planWorkspaceAgentSync, resolveAgentLiveRosterSnapshot, toWorkspaceTeamAgent } from "./tools.ts";
-import type { HostPaseoApi, HostProviderControlsInput, HostProviderSnapshotResult } from "./paseo-types.ts";
+import {
+  clearCommanderSessionOverrides, isActiveCommander, listWorkspaceAgents, planWorkspaceAgentSync,
+  resolveAgentLiveRosterSnapshot, toWorkspaceTeamAgent,
+} from "./tools.ts";
+import type { HostPaseoApi, HostProviderControlsInput } from "./paseo-types.ts";
 
 type PaseoApi = HostPaseoApi;
-type PaseoProviderSnapshotResult = HostProviderSnapshotResult;
-
 const providerDefaultValueSchema = FeatureValueSchema.nullable();
-
-function getDefaultModel(models: PaseoProviderSnapshotResult["entries"][number]["models"] = []) {
-  const selectable = models.filter((model) => model.isSelectable !== false);
-  return selectable.find((model) => model.isDefault) ?? selectable[0];
-}
 
 export async function fetchProviderCatalogSnapshot(
   paseo: PaseoApi,
@@ -38,7 +34,7 @@ export async function fetchProviderCatalogSnapshot(
     const { provider, status } = entry;
     const enabled = entry.enabled ?? true;
     const defaultModeId = entry.defaultModeId ?? null;
-    const defaultModel = getDefaultModel(entry.models);
+    const defaultModel = pickCatalogDefaultModel(entry);
     const result = enabled && status === "ready" && defaultModel
       ? await handleProviderControls({ provider, model: defaultModel.id, modeId: defaultModeId ?? undefined, cwd }, paseo, homeDir)
       : undefined;
@@ -63,7 +59,7 @@ export async function handleProviderControls(
   try {
     if (!model) {
       const snapshot = await paseo.providers.snapshot({ cwd });
-      model = getDefaultModel(snapshot.entries.find((entry) => entry.provider === provider)?.models)?.id;
+      model = pickCatalogDefaultModel(snapshot.entries.find((entry) => entry.provider === provider))?.id;
       if (!model) return { provider, controls: [], defaults: {}, error: `No model is available for ${provider}.` };
     }
     const controlsInput: HostProviderControlsInput = { provider: formatProviderModel(provider, model), modeId, cwd: cwd || homeDir };
@@ -95,7 +91,7 @@ export async function handleWorkspaceTeamState(
   paseo: PaseoApi,
   settings: TeamSettingsValues,
   homeDir: string,
-  catalogProviders: readonly import("../shared/contracts.ts").ProviderCatalogEntry[] = [],
+  catalog: readonly ProviderCatalogEntry[] | ((cwd?: string) => Promise<readonly ProviderCatalogEntry[]>) = [],
 ): Promise<WorkspaceTeamStateOutput> {
   const [workspace, agents] = await Promise.all([
     Promise.resolve().then(() => paseo.workspaces.ref(workspaceId).refresh()).catch(() => null),
@@ -106,13 +102,35 @@ export async function handleWorkspaceTeamState(
     const result = await Promise.resolve().then(() => paseo.agents.ref(agentId).refresh()).catch(() => null);
     if (result?.agent?.workspaceId === workspaceId) agent = result.agent;
   }
-  const directory = cwd ?? workspace?.workspaceDirectory ?? agent?.cwd ?? agents[0]?.cwd ?? null;
+  const directory = cwd ?? (agentId ? agent?.cwd : undefined) ?? workspace?.workspaceDirectory ?? agents[0]?.cwd ?? null;
+  const getProviders = (directory: string | null) => typeof catalog === "function" ? catalog(directory ?? undefined) : catalog;
+  const scope = { settings, workspaceId, homeDir };
   const effective = resolveEffectiveTeamConfig({
-    settings, workspaceId, cwd: directory, homeDir, metadata: agent?.metadata, labels: agent?.labels,
+    ...scope, cwd: directory, metadata: agent?.metadata, labels: agent?.labels,
   });
-  const { preset, presetId, enabled, sessionMemberOverrides } = effective;
+  const { preset, presetId, enabled } = effective;
+  const views = agents.map(toWorkspaceTeamAgent);
+  const commanders = !agentId ? agents.filter(isActiveCommander) : [];
+  const contexts = commanders.map((commander) => ({
+    commander,
+    effective: resolveEffectiveTeamConfig({ ...commander, ...scope }),
+  }));
+  const activeCommander = contexts.length === 1 ? contexts[0] : undefined;
+  const parentIds = new Set(views.map(({ parentAgentId }) => parentAgentId));
+  const [catalogProviders, parentPlans] = await Promise.all([
+    getProviders(directory),
+    Promise.all(contexts.filter(({ commander, effective }) => effective.enabled && parentIds.has(commander.id))
+      .map(async ({ commander, effective }) => {
+        const providers = await getProviders(commander.cwd);
+        const { resolved } = resolvePresetMembers(effective.preset, providers, commander.provider);
+        return [commander.id, { resolved, presetId: effective.presetId, providers }] as const;
+      })),
+  ]);
   const { resolved } = resolvePresetMembers(preset, catalogProviders, agent?.provider ?? null);
-  const commanderId = enabled && agent && toWorkspaceTeamAgent(agent).isCommander ? agent.id : null;
+  const plansByCommander = new Map(parentPlans);
+  if (enabled && agent && isActiveCommander(agent)) {
+    plansByCommander.set(agent.id, { resolved, presetId, providers: catalogProviders });
+  }
   return {
     workspaceId,
     cwd: directory,
@@ -122,11 +140,15 @@ export async function handleWorkspaceTeamState(
     excludedByDirectory: effective.excludedByDirectory,
     activePresetId: presetId,
     activePreset: preset,
-    sessionMemberOverrides,
-    resolvedMembers: resolved.map((item) => summarizeResolvedMember(item, Object.hasOwn(sessionMemberOverrides, item.member.roleId.toLowerCase()))),
-    agents: agents.map((item) => {
-      const view = toWorkspaceTeamAgent(item);
-      const plan = commanderId ? planWorkspaceAgentSync(item, view, commanderId, resolved, presetId) : null;
+    ...(!agentId ? { activeCommanderId: activeCommander?.commander.id ?? null } : {}),
+    sessionMemberOverrides: activeCommander?.effective.sessionMemberOverrides ?? effective.sessionMemberOverrides,
+    resolvedMembers: resolved.map((item) => summarizeResolvedMember(item, Object.hasOwn(effective.sessionMemberOverrides, item.member.roleId.toLowerCase()))),
+    agents: views.map((view, index) => {
+      const parentId = view.parentAgentId;
+      const parentPlan = parentId ? plansByCommander.get(parentId) : undefined;
+      const plan = parentId && parentPlan
+        ? planWorkspaceAgentSync(agents[index], view, parentId, parentPlan.resolved, parentPlan.presetId, parentPlan.providers)
+        : null;
       if (!plan) return view;
       const { syncStatus, syncReason, targetProviderModel } = plan;
       return { ...view, syncStatus, syncReason, targetProviderModel };
@@ -138,7 +160,7 @@ export function handlePreviewCommanderPrompt(
   { preset: draft, presetId, cwd, workspaceId, roleId }: PreviewCommanderPromptInput,
   settings: TeamSettingsValues,
   homeDir: string,
-  catalogProviders: readonly import("../shared/contracts.ts").ProviderCatalogEntry[] = [],
+  catalogProviders: readonly ProviderCatalogEntry[] = [],
 ): PreviewCommanderPromptOutput {
   const preset = draft ?? resolveEffectiveTeamConfig({
     settings, cwd, workspaceId, homeDir, metadata: { [METADATA_KEYS.presetId]: presetId },
@@ -184,16 +206,15 @@ export async function handleRosterCallDetail(
 
 export function registerTeamRpcs(
   server: Pick<PluginServerContext, "handle">,
-  cache: ReturnType<typeof createSettingsCache>,
+  cache: Pick<ReturnType<typeof createSettingsCache>, "waitReady" | "getSettings" | "isReady">,
   homeDir: string,
   catalogCache?: ProviderCatalogCache,
   rosterHistory?: RosterHistory,
 ): void {
   server.handle(getProviderCatalogRpc, async (input, { paseo }) => {
-    catalogCache?.bind(paseo);
-    const result = await handleProviderCatalog(input, paseo, homeDir);
-    catalogCache?.update(result.providers);
-    return result;
+    if (!catalogCache) return handleProviderCatalog(input, paseo, homeDir);
+    const snapshot = await catalogCache.refresh(paseo, { cwd: input.cwd, forceRefresh: input.refresh });
+    return { homeDir, ...snapshot };
   });
   server.handle(getProviderControlsRpc, (input, { paseo }) => {
     catalogCache?.bind(paseo);
@@ -201,9 +222,8 @@ export function registerTeamRpcs(
   });
   server.handle(getWorkspaceTeamStateRpc, async (input, { paseo }) => {
     await cache.waitReady();
-    catalogCache?.bind(paseo);
-    const providers = catalogCache ? await catalogCache.ensureFresh(paseo, { cwd: input.cwd }) : [];
-    return handleWorkspaceTeamState(input, paseo, cache.getSettings(), homeDir, providers);
+    return handleWorkspaceTeamState(input, paseo, cache.getSettings(), homeDir,
+      catalogCache && ((cwd) => catalogCache.ensureFresh(paseo, { cwd })));
   });
   server.handle(previewCommanderPromptRpc, async (input, { paseo }) => {
     await cache.waitReady();
@@ -213,4 +233,9 @@ export function registerTeamRpcs(
   });
   server.handle(getRosterCallDetailRpc, (input, { paseo }) =>
     handleRosterCallDetail(input, paseo, cache, homeDir, catalogCache, rosterHistory));
+  server.handle(clearSessionOverridesRpc, async (input, { paseo }) => {
+    await cache.waitReady();
+    if (!cache.isReady()) return { ok: false, sessionMemberOverrides: {}, error: "团队设置尚未就绪。" };
+    return clearCommanderSessionOverrides(paseo, input, cache.getSettings, homeDir);
+  });
 }

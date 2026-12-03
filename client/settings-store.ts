@@ -14,20 +14,31 @@ type AsyncBool = Promise<BoolResult>;
 type VoidResult = void;
 type AsyncVoid = Promise<VoidResult>;
 
+export type SettingsStoreStatus = "loading" | "ready" | "invalid" | "error";
+
 export interface SettingsStoreSnapshot {
   readonly values: TeamSettingsValues;
   readonly revision: string | null;
+  readonly status: SettingsStoreStatus;
   readonly loaded: boolean;
   readonly saving: boolean;
 }
+
+export type TeamSettingsPatch =
+  | Partial<TeamSettingsValues>
+  | ((current: TeamSettingsValues) => Partial<TeamSettingsValues>);
 
 const rpcContracts = settingsRpc(teamSettings.id);
 
 let boundClient: PluginClientContext | null = null;
 let bindGeneration = 0;
+let readSeq = 0;
+let pendingWriteCount = 0;
+let writeQueue: AsyncVoid = Promise.resolve();
 let snapshot: SettingsStoreSnapshot = {
   values: DEFAULT_TEAM_SETTINGS,
   revision: null,
+  status: "loading",
   loaded: false,
   saving: false,
 };
@@ -81,11 +92,13 @@ export function syncSettingsSnapshot(
   values: TeamSettingsValues,
   revision: string,
 ): VoidResult {
+  readSeq += 1;
   setSnapshot({
     values: safeParseTeamSettings(values),
     revision,
+    status: "ready",
     loaded: true,
-    saving: false,
+    saving: pendingWriteCount > 0,
   });
 }
 
@@ -94,100 +107,191 @@ export async function refreshTeamSettings(): Promise<SettingsStoreSnapshot> {
   const generation = bindGeneration;
   if (!client) return snapshot;
 
+  const seq = readSeq + 1;
+  readSeq = seq;
+
   try {
     const result = await client.rpc(rpcContracts.read, {});
-    if (generation !== bindGeneration) return snapshot;
+    if (generation !== bindGeneration || seq !== readSeq) return snapshot;
 
     if (result.status === "ready") {
-      setSnapshot({
-        values: safeParseTeamSettings(result.values),
-        revision: result.revision,
-        loaded: true,
-        saving: false,
-      });
+      const parsed = teamSettingsSchema.safeParse(result.values ?? {});
+      if (parsed.success) {
+        setSnapshot({
+          values: parsed.data,
+          revision: result.revision,
+          status: "ready",
+          loaded: true,
+          saving: snapshot.saving,
+        });
+      } else {
+        setSnapshot({
+          values: DEFAULT_TEAM_SETTINGS,
+          revision: null,
+          status: "invalid",
+          loaded: true,
+          saving: snapshot.saving,
+        });
+      }
     } else {
       setSnapshot({
         values: DEFAULT_TEAM_SETTINGS,
-        revision: result.revision,
+        revision: null,
+        status: "invalid",
         loaded: true,
-        saving: false,
+        saving: snapshot.saving,
       });
     }
   } catch (error) {
-    if (generation === bindGeneration) {
+    if (generation === bindGeneration && seq === readSeq) {
       console.warn("[paseo-team-manager] Failed to read settings", error);
+      if (snapshot.status !== "ready") {
+        setSnapshot({
+          ...snapshot,
+          revision: null,
+          status: "error",
+          loaded: true,
+        });
+      }
     }
   }
   return snapshot;
 }
 
-export async function patchTeamSettings(
-  patch: Partial<TeamSettingsValues>,
-): AsyncBool {
+export function patchTeamSettings(patchOrUpdater: TeamSettingsPatch): AsyncBool {
   const client = boundClient;
   const generation = bindGeneration;
-  if (!client) return false;
+  if (!client) return Promise.resolve(false);
 
-  setSnapshot({ ...snapshot, saving: true });
+  pendingWriteCount += 1;
+  if (!snapshot.saving) {
+    setSnapshot({ ...snapshot, saving: true });
+  }
 
-  const tryWrite = async (): Promise<"saved" | "conflict" | "failed"> => {
-    let revision = snapshot.revision;
-    if (revision === null) {
-      await refreshTeamSettings();
-      revision = snapshot.revision;
+  const run = async (): AsyncBool => {
+    try {
+      if (generation !== bindGeneration || boundClient !== client) {
+        return false;
+      }
+
+      const resolvePatch = (
+        current: TeamSettingsValues,
+      ): Partial<TeamSettingsValues> =>
+        typeof patchOrUpdater === "function"
+          ? patchOrUpdater(current)
+          : patchOrUpdater;
+
+      const tryWrite = async (): Promise<"saved" | "conflict" | "failed"> => {
+        if (snapshot.status === "invalid") {
+          return "failed";
+        }
+        if (snapshot.status !== "ready" || snapshot.revision === null) {
+          await refreshTeamSettings();
+        }
+        if (
+          generation !== bindGeneration ||
+          snapshot.status !== "ready" ||
+          snapshot.revision === null
+        ) {
+          return "failed";
+        }
+
+        const revision = snapshot.revision;
+        const patch = resolvePatch(snapshot.values);
+        const parsed = teamSettingsSchema.safeParse({
+          ...snapshot.values,
+          ...patch,
+        });
+        if (!parsed.success) {
+          return "failed";
+        }
+
+        const result = await client.rpc(rpcContracts.write, {
+          revision,
+          values: parsed.data,
+        });
+        if (generation !== bindGeneration) return "failed";
+
+        if (result.status === "saved") {
+          readSeq += 1;
+          const savedParsed = teamSettingsSchema.safeParse(result.values ?? {});
+          if (savedParsed.success) {
+            setSnapshot({
+              values: savedParsed.data,
+              revision: result.revision,
+              status: "ready",
+              loaded: true,
+              saving: pendingWriteCount > 1,
+            });
+            return "saved";
+          }
+          setSnapshot({
+            values: DEFAULT_TEAM_SETTINGS,
+            revision: null,
+            status: "invalid",
+            loaded: true,
+            saving: pendingWriteCount > 1,
+          });
+          return "failed";
+        }
+        if (result.status === "conflict") {
+          return "conflict";
+        }
+        return "failed";
+      };
+
+      const first = await tryWrite();
+      if (first === "saved") return true;
+      if (first === "conflict") {
+        await refreshTeamSettings();
+        if (
+          generation !== bindGeneration ||
+          snapshot.status !== "ready" ||
+          snapshot.revision === null
+        ) {
+          return false;
+        }
+        const second = await tryWrite();
+        if (second === "saved") return true;
+      }
+      return false;
+    } catch (error) {
+      if (generation === bindGeneration) {
+        console.warn("[paseo-team-manager] Failed to update settings", error);
+      }
+      return false;
+    } finally {
+      if (generation === bindGeneration) {
+        pendingWriteCount = Math.max(0, pendingWriteCount - 1);
+        if (pendingWriteCount === 0 && snapshot.saving) {
+          setSnapshot({ ...snapshot, saving: false });
+        }
+      }
     }
-    if (revision === null || generation !== bindGeneration) {
-      return "failed";
-    }
-
-    const nextValues = safeParseTeamSettings({
-      ...snapshot.values,
-      ...patch,
-    });
-
-    const result = await client.rpc(rpcContracts.write, {
-      revision,
-      values: nextValues,
-    });
-    if (generation !== bindGeneration) return "failed";
-
-    if (result.status === "saved") {
-      setSnapshot({
-        values: safeParseTeamSettings(result.values),
-        revision: result.revision,
-        loaded: true,
-        saving: false,
-      });
-      return "saved";
-    }
-    if (result.status === "conflict") {
-      return "conflict";
-    }
-    return "failed";
   };
 
-  try {
-    const first = await tryWrite();
-    if (first === "saved") return true;
-    if (first === "conflict") {
-      await refreshTeamSettings();
-      const second = await tryWrite();
-      if (second === "saved") return true;
-    }
-  } catch (error) {
-    console.warn("[paseo-team-manager] Failed to update settings", error);
-  }
-
-  if (generation === bindGeneration) {
-    setSnapshot({ ...snapshot, saving: false });
-  }
-  return false;
+  const task = writeQueue.then(run, run);
+  writeQueue = task.then(
+    () => undefined,
+    () => undefined,
+  );
+  return task;
 }
 
 export function bindSettingsStore(client: PluginClientContext): () => VoidResult {
   bindGeneration += 1;
+  readSeq += 1;
+  pendingWriteCount = 0;
+  writeQueue = Promise.resolve();
   const generation = bindGeneration;
   boundClient = client;
+  setSnapshot({
+    values: DEFAULT_TEAM_SETTINGS,
+    revision: null,
+    status: "loading",
+    loaded: false,
+    saving: false,
+  });
 
   const abortController = new AbortController();
   let releaseObservation: (() => VoidResult | AsyncVoid) | null = null;
@@ -237,6 +341,9 @@ export function bindSettingsStore(client: PluginClientContext): () => VoidResult
     if (generation === bindGeneration) {
       boundClient = null;
       bindGeneration += 1;
+      readSeq += 1;
+      pendingWriteCount = 0;
+      writeQueue = Promise.resolve();
     }
   };
 }

@@ -15,7 +15,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import {
-  isHighCostModelId,
+  pickCatalogDefaultModel,
   resolveRoleFromCatalog,
   resolveTeamMember,
 } from "../shared/catalog-defaults.ts";
@@ -114,10 +114,10 @@ function getSelectableModels(entry: ProviderCatalogEntry | undefined): ProviderC
 }
 
 function pickDefaultModel(entry: ProviderCatalogEntry | undefined): ProviderCatalogModel | undefined {
-  const selectable = getSelectableModels(entry);
-  const affordable = selectable.filter((item) => !isHighCostModelId(item.id));
-  const pool = affordable.length > 0 ? affordable : selectable;
-  return pool.find((item) => item.isDefault) ?? pool[0];
+  return (
+    pickCatalogDefaultModel(entry, { excludeHighCost: true }) ??
+    pickCatalogDefaultModel(entry)
+  );
 }
 
 function pickDefaultThinking(
@@ -240,7 +240,16 @@ export function MemberEditorModal({
   const [controlsError, setControlsError] = useState<NullableStr>(null);
   const [submitting, setSubmitting] = useState<Bool>(false);
   const controlsRequestRef = useRef(0);
+  const lastControlsScopeRef = useRef("");
   const wasOpenRef = useRef(false);
+
+  const resetControlsState = useCallback(() => {
+    controlsRequestRef.current += 1;
+    lastControlsScopeRef.current = "";
+    setControls([]);
+    setControlDefaults({});
+    setControlsError(null);
+  }, []);
 
   useEffect(() => {
     const justOpened = open && !wasOpenRef.current;
@@ -254,11 +263,9 @@ export function MemberEditorModal({
     setProviderError(null);
     setModelError(null);
     setPoolError(null);
-    setControls([]);
-    setControlDefaults({});
-    setControlsError(null);
+    resetControlsState();
     setSubmitting(false);
-  }, [open, initialMember]);
+  }, [open, initialMember, resetControlsState]);
 
   const isAutoProvider = draft.provider === AUTO_PROVIDER;
 
@@ -359,11 +366,18 @@ export function MemberEditorModal({
 
   useEffect(() => {
     if (!open || isAutoProvider || !activeSlot.provider.trim()) {
+      lastControlsScopeRef.current = "";
       setControls([]);
       setControlDefaults({});
       setControlsLoading(false);
       setControlsError(null);
       return;
+    }
+    const scopeKey = `${safeActiveIndex}:${activeSlot.provider.trim().toLowerCase()}`;
+    if (lastControlsScopeRef.current !== scopeKey) {
+      lastControlsScopeRef.current = scopeKey;
+      setControls([]);
+      setControlDefaults({});
     }
     const reqId = controlsRequestRef.current + 1;
     controlsRequestRef.current = reqId;
@@ -487,6 +501,7 @@ export function MemberEditorModal({
 
   const handleProviderChange = useCallback(
     (nextProvider: Str) => {
+      resetControlsState();
       setProviderError(null);
       setModelError(null);
       setPoolError(null);
@@ -530,7 +545,7 @@ export function MemberEditorModal({
         };
       });
     },
-    [safeActiveIndex, providers, updateActiveSlot],
+    [resetControlsState, safeActiveIndex, providers, updateActiveSlot],
   );
 
   const handleModelChange = useCallback(
@@ -593,6 +608,7 @@ export function MemberEditorModal({
 
   const handleAddCandidate = useCallback(() => {
     if (isAutoProvider || allSlots.length >= MAX_MODEL_POOL_SIZE) return;
+    resetControlsState();
     setProviderError(null);
     setModelError(null);
     setPoolError(null);
@@ -616,20 +632,22 @@ export function MemberEditorModal({
       additionalModels: [...current.additionalModels, cloneSpec(nextCandidate)],
     }));
     setActiveSlotIndex(nextIndex);
-  }, [isAutoProvider, allSlots, providers, draft.provider]);
+  }, [resetControlsState, isAutoProvider, allSlots, providers, draft.provider]);
 
   const handlePromoteActiveSlot = useCallback(() => {
     if (safeActiveIndex <= 0) return;
+    resetControlsState();
     setPoolError(null);
     setDraft((current) => {
       const slots = getDraftSlots(current);
       return applySlotsToDraft(current, promotePoolSlotToPrimary(slots, safeActiveIndex));
     });
     setActiveSlotIndex(0);
-  }, [safeActiveIndex]);
+  }, [resetControlsState, safeActiveIndex]);
 
   const handleRemoveActiveSlot = useCallback(() => {
     if (allSlots.length <= 1) return;
+    resetControlsState();
     setProviderError(null);
     setModelError(null);
     setPoolError(null);
@@ -639,7 +657,7 @@ export function MemberEditorModal({
       return applySlotsToDraft(current, removePoolSlot(slots, safeActiveIndex));
     });
     setActiveSlotIndex(Math.max(0, Math.min(safeActiveIndex, nextLength - 1)));
-  }, [allSlots.length, safeActiveIndex]);
+  }, [resetControlsState, allSlots.length, safeActiveIndex]);
 
   const handleSave = useCallback(async () => {
     if (submitting) return;
@@ -1059,6 +1077,9 @@ export function MemberEditorModal({
                         key={`slot-${index}`}
                         accessibilityRole="button"
                         onPress={() => {
+                          if (index !== safeActiveIndex) {
+                            resetControlsState();
+                          }
                           setActiveSlotIndex(index);
                           setProviderError(null);
                           setModelError(null);
@@ -1140,7 +1161,7 @@ export function MemberEditorModal({
               </View>
             ) : null}
 
-            {providerOptions.length > 0 ? (
+            {providers.length > 0 ? (
               <SettingsSelect<Str>
                 label={t("memberModal.providerLabel")}
                 error={providerError}
@@ -1209,7 +1230,7 @@ export function MemberEditorModal({
                   </Text>
                 </View>
               </View>
-            ) : modelOptions.length > 0 ? (
+            ) : selectableModels.length > 0 ? (
               <SettingsSelect<Str>
                 label={t("memberModal.modelLabel")}
                 error={modelError}
@@ -1308,7 +1329,10 @@ export function MemberEditorModal({
                       hint={control.description}
                       value={checked}
                       onValueChange={(value) =>
-                        handleFeatureChange(control.key, value)
+                        handleFeatureChange(
+                          control.key,
+                          value === fallbackDefault ? null : value,
+                        )
                       }
                     />
                   );

@@ -27,27 +27,31 @@ export interface SubagentSyncPlan {
   createAgentParams: ReturnType<typeof buildMemberCreateAgentParams> | null;
 }
 
+export function selectSubagentTargetSpec(
+  { provider, model }: Pick<SubagentSnapshot, "provider" | "model">,
+  target: ResolvedTeamMember | undefined,
+) {
+  if (!target || target.status === "unresolved" || target.status === "fallback-caller") return;
+  const pool = target.resolvedPool?.length ? target.resolvedPool
+    : target.member.provider.trim().toLowerCase() !== AUTO_PROVIDER ? [target.member] : [];
+  const sameProvider = pool.filter((spec) => spec.provider.trim().toLowerCase() === provider.trim().toLowerCase());
+  return sameProvider.find((spec) => spec.model === model) ?? sameProvider[0] ?? pool[0];
+}
+
 export function evaluateSubagentSync(
   agent: SubagentSnapshot,
   target: ResolvedTeamMember | undefined,
   presetId: string,
+  controlDefaults?: Readonly<Record<string, FeatureValue>>,
 ): SubagentSyncPlan {
   const emptyPlan = { updateAgentParams: null, createAgentParams: null };
-  const pool = target?.resolvedPool?.length ? target.resolvedPool
-    : target && target.member.provider.trim().toLowerCase() !== AUTO_PROVIDER ? [target.member] : [];
-  if (!target || target.status === "unresolved" || pool.length === 0) {
+  const spec = selectSubagentTargetSpec(agent, target);
+  if (!target || !spec?.model.trim()) {
     return { ...emptyPlan, syncStatus: "unresolved", syncReason: target?.fallbackReason ?? "当前预设没有可用的角色目标配置。", targetProviderModel: null };
   }
 
-  const provider = agent.provider.trim().toLowerCase();
-  const sameProviderPool = pool.filter((spec) => spec.provider.trim().toLowerCase() === provider);
-  const matched = sameProviderPool.find((spec) => spec.model === agent.model);
-  const spec = matched ?? sameProviderPool[0] ?? pool[0];
   const targetProviderModel = formatProviderModel(spec.provider, spec.model);
-  if (sameProviderPool.length === 0) {
-    if (!spec.model) {
-      return { ...emptyPlan, syncStatus: "unresolved", syncReason: "请先确认目标提供方的可用模型，再创建替代会话。", targetProviderModel: null };
-    }
+  if (spec.provider.trim().toLowerCase() !== agent.provider.trim().toLowerCase()) {
     return {
       ...emptyPlan,
       syncStatus: "replace-provider",
@@ -58,16 +62,22 @@ export function evaluateSubagentSync(
   }
 
   const settings: SyncSettings = {};
-  if (!matched && spec.model) settings.model = spec.model;
+  const matched = spec.model === agent.model;
+  if (!matched) settings.model = spec.model;
   const thinking = matched && spec.thinkingOptionId
     ? agent.thinkingOptionId ?? agent.effectiveThinkingOptionId
     : agent.thinkingOptionId;
-  if (spec.model && (spec.thinkingOptionId || null) !== (thinking || null)) {
+  if ((spec.thinkingOptionId || null) !== (thinking || null)) {
     settings.thinkingOptionId = spec.thinkingOptionId || null;
   }
   if (agent.options) {
     const options = agent.options;
     const changed = Object.entries(spec.features).filter(([key, value]) => options[key] !== value);
+    for (const [key, value] of Object.entries(controlDefaults ?? {})) {
+      if (!Object.hasOwn(spec.features, key) && Object.hasOwn(options, key) && options[key] !== value) {
+        changed.push([key, value]);
+      }
+    }
     if (changed.length > 0) settings.features = Object.fromEntries(changed);
   }
   const changes = Object.keys(settings);

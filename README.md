@@ -35,13 +35,13 @@ An explicitly configured role can save up to six models. It stores its primary i
 
 The Advisor gives independent, read-only second opinions on architecture, trade-offs, and root causes. Its automatic pool lists Carbon first with `high` thinking and Astra second with `xhigh` thinking and `service_tier: "default"` when supported. A host with one preferred model uses it alone. A host with neither chooses a regular catalog model without a fallback warning. Astra is the single named high-cost exception in automatic selection.
 
-Settings schema v3 adds the Advisor to saved `default-fullstack` presets that lack the role. It goes after Frontend when present, or at the end. Existing role settings and custom presets are preserved by this step. Upgrades from settings v1 first apply the existing model migration.
-
-Settings schema v4 fills in `additionalModels: []` for existing members missing that field. It preserves all v3 settings and the fingerprints used by existing single-model session overrides.
+Team Manager v0.4.2 uses settings schema v5. The migration keeps the first occurrence of each member ID and gives later duplicates stable, unused suffixes. The v3 Advisor migration also allocates an unused ID when `advisor` is already taken. Upgrades from v1 still apply the legacy model migration and populate missing model pools in v4. Member model fingerprints remain compatible with existing single-model overrides.
 
 Auto-match and fallback inherit Paseo's session permission defaults. When the catalog is available, the plugin applies an explicit preset mode only if the selected model's provider supports it.
 
-The global team switch is a hard gate. When it is disabled, session metadata and workspace overrides cannot enable team behavior. Creation defaults apply only when team mode is enabled for the current directory or workspace and the new agent explicitly carries the team role metadata.
+Both lifecycle hooks wait for a valid settings snapshot and retain the last valid one through transient settings errors. The global team switch gates all injection. On Paseo 0.18.x, the create hook scopes policy by workspace ID so workspaces sharing a directory can have independent overrides. Paseo 0.17.1 uses directory policy when the request has no workspace ID. Creation defaults require explicit role metadata and an enabled scope. A supplied model must match a slot to receive its defaults. A role session can inherit enablement from its parent Commander unless it explicitly opts out.
+
+The host provider catalog caches up to 32 directory scopes and invalidates them when providers change. Automatic selection filters retired Gemini Flash entries and foreign models in Antigravity. When a role has no resolved model, the Commander receives instructions to discover one through `list_providers` and `list_models`.
 
 ## Changing models in an existing Commander session
 
@@ -51,11 +51,13 @@ Starting in v0.3.1, editing a role's model configuration or restoring its defaul
 
 The Commander checks the live roster before assigning work. An existing session is compared with its exact model in the pool. If that model is unavailable and its provider has another candidate, the Commander uses native `update_agent` to sync to the first candidate from that provider while preserving context. If the provider has no candidate and the Commander has no reusable session, it creates a replacement using the first model in the pool, hands off a context summary, and keeps the original session available. Archiving requires an explicit user request.
 
-Model updates preserve existing session permission modes. A new agent can inherit an explicitly configured preset mode when the override keeps that preset's provider. Auto and cross-provider overrides and replacement plans leave the new session's mode to Paseo. If Paseo requires an explicit mode to create the replacement, the user chooses it for the target provider.
+Model updates preserve existing session permission modes. A new agent can inherit an explicitly configured mode from the exact provider/model slot, including a candidate slot. Automatic matching, fallback and sync plans leave permission mode selection to Paseo or the user. When a controlled feature is cleared, an in-place sync restores its catalog default if the current value differs and the target model's catalog describes that control.
+
+The workspace state computes each live role session's drift against its parent in that workspace. When the workspace has exactly one active Commander, the RPC includes its `activeCommanderId` and session overrides. The `team.clear_session_overrides` RPC clears one role or all overrides and serializes the write with `team_update_member_model` for that Commander. Commander's roster and sync plans also include its live children in other workspaces or worktrees.
 
 ## Roster timeline details
 
-The v0.3.4 roster card uses a timeline transformer to recognize `team_get_roster` calls and a renderer to show expandable details. When the provider includes the tool output in the timeline, the card can render the embedded snapshot or text. Otherwise, the read-only `team.roster_call_detail` RPC looks up the call snapshot by agent and timestamp, and binds a matched call ID for repeat views. If there is no reliable match, including after a daemon restart, the RPC returns the current roster with a live fallback label. Call snapshots and bindings are kept in a bounded, in-memory cache with no extra disk persistence.
+The roster card can render embedded output from `team_get_roster`. Otherwise, the read-only `team.roster_call_detail` RPC looks up the snapshot by agent and timestamp. Each recorded snapshot can bind to one call ID and serve repeat views of that call. If there is no reliable match, including after a daemon restart, the RPC returns the current roster with a live fallback label. Call snapshots and bindings are kept in a bounded, in-memory cache.
 
 ## Installation
 

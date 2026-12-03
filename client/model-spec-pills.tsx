@@ -121,6 +121,11 @@ const POOL_BADGE_PALETTE: DualPalette<PillPalette> = {
   dark: { bg: "#251C42", border: "#5E43B5", text: "#C5B3FF" },
 };
 
+const UNAVAILABLE_BADGE_PALETTE: DualPalette<PillPalette> = {
+  light: { bg: "#FEF3E6", border: "#F3B77A", text: "#B45309" },
+  dark: { bg: "#382210", border: "#9A5218", text: "#FDBA74" },
+};
+
 function hashString(input: string): number {
   let hash = 2166136261;
   for (let i = 0; i < input.length; i += 1) {
@@ -144,8 +149,11 @@ function getProviderPalette(
   return isDark ? fallback.dark : fallback.light;
 }
 
-export function getPoolBadgePalette(surfaceColor: string): PillPalette {
-  const isDark = isDarkSurfaceColor(surfaceColor);
+export function getPoolBadgePalette(
+  surfaceColor: string,
+  foregroundColor?: string | null,
+): PillPalette {
+  const isDark = isDarkSurfaceColor(surfaceColor, foregroundColor);
   return isDark ? POOL_BADGE_PALETTE.dark : POOL_BADGE_PALETTE.light;
 }
 
@@ -157,7 +165,10 @@ export interface ModelSpecPillsRowProps {
   readonly rankLabel?: string;
   readonly isPrimaryRank?: boolean;
   readonly muted?: boolean;
+  readonly unavailableLabel?: string;
 }
+
+type SlotIndex = number;
 
 export interface ModelPoolPillsListProps {
   readonly specs: readonly MemberConfigSummaryInput[];
@@ -167,6 +178,8 @@ export interface ModelPoolPillsListProps {
   readonly primaryLabel: string;
   readonly candidateLabel: (index: number) => string;
   readonly muted?: boolean;
+  readonly unavailableIndices?: ReadonlySet<SlotIndex>;
+  readonly unavailableLabel?: string;
 }
 
 export function ModelSpecPillsRow({
@@ -177,14 +190,15 @@ export function ModelSpecPillsRow({
   rankLabel,
   isPrimaryRank = false,
   muted = false,
+  unavailableLabel,
 }: ModelSpecPillsRowProps) {
   const pills = useMemo(
     () => buildModelSpecPills(spec, locale),
     [spec, locale],
   );
   const isDark = useMemo(
-    () => isDarkSurfaceColor(theme.colors.surface0),
-    [theme.colors.surface0],
+    () => isDarkSurfaceColor(theme.colors.surface0, theme.colors.foreground),
+    [theme.colors.surface0, theme.colors.foreground],
   );
 
   const rankPalette = isPrimaryRank
@@ -196,6 +210,9 @@ export function ModelSpecPillsRow({
       : RANK_CANDIDATE_PALETTE.light;
 
   const featurePalette = isDark ? FEATURE_PALETTE.dark : FEATURE_PALETTE.light;
+  const unavailablePalette = isDark
+    ? UNAVAILABLE_BADGE_PALETTE.dark
+    : UNAVAILABLE_BADGE_PALETTE.light;
 
   const styles = useMemo(
     () =>
@@ -226,19 +243,23 @@ export function ModelSpecPillsRow({
         providerText: {
           fontSize: compact ? 11.5 : 12,
           fontWeight: "700",
+          flexShrink: 1,
         },
         modelText: {
           color: muted ? theme.colors.foregroundMuted : theme.colors.foreground,
           fontSize: compact ? 11.5 : 12,
           fontWeight: "600",
+          flexShrink: 1,
         },
         secondaryText: {
           fontSize: compact ? 11 : 11.5,
           fontWeight: "600",
+          flexShrink: 1,
         },
         rankText: {
           fontSize: compact ? 11 : 11.5,
           fontWeight: isPrimaryRank ? "600" : "500",
+          flexShrink: 1,
         },
       }),
     [theme, compact, muted, isPrimaryRank],
@@ -376,6 +397,24 @@ export function ModelSpecPillsRow({
         </View>
       ) : null}
       {pills.map(renderPill)}
+      {unavailableLabel ? (
+        <View
+          style={[
+            styles.pillBase,
+            {
+              backgroundColor: unavailablePalette.bg,
+              borderColor: unavailablePalette.border,
+            },
+          ]}
+        >
+          <Text
+            numberOfLines={1}
+            style={[styles.secondaryText, { color: unavailablePalette.text }]}
+          >
+            {unavailableLabel}
+          </Text>
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -388,6 +427,8 @@ export function ModelPoolPillsList({
   primaryLabel,
   candidateLabel,
   muted = false,
+  unavailableIndices,
+  unavailableLabel,
 }: ModelPoolPillsListProps) {
   const styles = useMemo(
     () =>
@@ -404,31 +445,37 @@ export function ModelPoolPillsList({
   }
 
   if (specs.length === 1) {
+    const slotUnavailable = Boolean(unavailableIndices?.has(0));
     return (
       <ModelSpecPillsRow
         spec={specs[0]}
         theme={theme}
         compact={compact}
         locale={locale}
-        muted={muted}
+        muted={muted || slotUnavailable}
+        unavailableLabel={slotUnavailable ? unavailableLabel : undefined}
       />
     );
   }
 
   return (
     <View style={styles.list}>
-      {specs.map((spec, index) => (
-        <ModelSpecPillsRow
-          key={`${spec.provider}/${spec.model}#${index}`}
-          spec={spec}
-          theme={theme}
-          compact={compact}
-          locale={locale}
-          rankLabel={index === 0 ? primaryLabel : candidateLabel(index + 1)}
-          isPrimaryRank={index === 0}
-          muted={muted}
-        />
-      ))}
+      {specs.map((spec, index) => {
+        const slotUnavailable = Boolean(unavailableIndices?.has(index));
+        return (
+          <ModelSpecPillsRow
+            key={`${spec.provider}/${spec.model}#${index}`}
+            spec={spec}
+            theme={theme}
+            compact={compact}
+            locale={locale}
+            rankLabel={index === 0 ? primaryLabel : candidateLabel(index + 1)}
+            isPrimaryRank={index === 0}
+            muted={muted || slotUnavailable}
+            unavailableLabel={slotUnavailable ? unavailableLabel : undefined}
+          />
+        );
+      })}
     </View>
   );
 }

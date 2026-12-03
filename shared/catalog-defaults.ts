@@ -2,6 +2,7 @@ import {
   AUTO_PROVIDER,
   getMemberModelSpecs,
   hasAutoModelOverride,
+  type FeatureValue,
   type TeamMember,
   type TeamPreset,
 } from "./settings.ts";
@@ -36,7 +37,6 @@ interface RolePreferences {
   preferredPoolTargets?: PreferredPoolTarget[];
   modelIds: string[];
   thinkingIds: string[];
-  excludeHighCostAndLegacyModels?: boolean;
 }
 
 const ROLE_ALIASES: Record<string, string> = {
@@ -70,7 +70,6 @@ const ROLE_PREFERENCES: Record<string, RolePreferences> = {
     ],
     modelIds: ["gemini-4-carbon", "gemini-4-neon", "auto/gpt-6.2-sol"],
     thinkingIds: ["xhigh", "high", "medium"],
-    excludeHighCostAndLegacyModels: true,
   },
   reviewer: {
     providers: ["codex", "claude", "antigravity"],
@@ -99,7 +98,7 @@ function canonicalProvider(provider: string): string {
   return provider.trim().toLowerCase();
 }
 
-function isAntigravityModel(model: ProviderCatalogModel): boolean {
+export function isAntigravityNativeModel(model: Pick<ProviderCatalogModel, "id">): boolean {
   return /gemini/i.test(model.id) && !RETIRED_FLASH_MODEL.test(model.id) && !/claude/i.test(model.id);
 }
 
@@ -107,21 +106,30 @@ function selectableModels(entry: ProviderCatalogEntry): ProviderCatalogModel[] {
   return entry.models.filter((model) => model.isSelectable !== false);
 }
 
-function chooseModel(
-  entry: ProviderCatalogEntry,
-  preferredIds: readonly string[],
-  excludeHighCostAndLegacyModels = false,
-): ProviderCatalogModel | null {
-  const pool = selectableModels(entry).filter((model) =>
-    !isHighCostModelId(model.id) && (!excludeHighCostAndLegacyModels || !RETIRED_FLASH_MODEL.test(model.id)));
-  const effectivePool = canonicalProvider(entry.provider) === "antigravity"
-    ? pool.filter(isAntigravityModel)
-    : pool;
+export function pickCatalogDefaultModel<Model extends Pick<ProviderCatalogModel, "id" | "isSelectable" | "isDefault">>(
+  entry: { provider: string; models?: readonly Model[] } | undefined,
+  { preferredIds = [], excludeHighCost = false }: { preferredIds?: readonly string[]; excludeHighCost?: boolean } = {},
+): Model | undefined {
+  if (!entry) return;
+  const antigravity = canonicalProvider(entry.provider) === "antigravity";
+  const pool = (entry.models ?? []).filter((model) =>
+    model.isSelectable !== false && !RETIRED_FLASH_MODEL.test(model.id) &&
+    (!antigravity || isAntigravityNativeModel(model)) && (!excludeHighCost || !isHighCostModelId(model.id)));
   for (const preferredId of preferredIds) {
-    const match = effectivePool.find((model) => model.id === preferredId);
+    const match = pool.find((model) => model.id === preferredId);
     if (match) return match;
   }
-  return effectivePool.find((model) => model.isDefault) ?? effectivePool[0] ?? null;
+  return pool.find((model) => model.isDefault) ?? pool[0];
+}
+
+export function getCatalogControlDefaults(
+  spec: Pick<ResolvedModelSpec, "provider" | "model">,
+  providers: readonly ProviderCatalogEntry[],
+): Readonly<Record<string, FeatureValue>> | undefined {
+  const entry = providers.find((item) => isReady(item) && canonicalProvider(item.provider) === canonicalProvider(spec.provider));
+  if (!entry || pickCatalogDefaultModel(entry)?.id !== spec.model) return;
+  return Object.fromEntries(entry.controls.flatMap(({ key, defaultValue }) =>
+    defaultValue === undefined ? [] : [[key, defaultValue] as const]));
 }
 
 function chooseOption(options: readonly { id: string; isDefault?: boolean }[], preferred: readonly string[], fallback: string): string {
@@ -139,7 +147,7 @@ function isReady(entry: ProviderCatalogEntry): boolean {
 
 function chooseEntry(preferences: RolePreferences, providers: readonly ProviderCatalogEntry[]): ProviderCatalogEntry | null {
   const available = providers.filter((entry) => isReady(entry) &&
-    chooseModel(entry, preferences.modelIds, preferences.excludeHighCostAndLegacyModels) !== null);
+    pickCatalogDefaultModel(entry, { excludeHighCost: true }) !== undefined);
   for (const preferredProvider of preferences.providers) {
     const entry = available.find((candidate) => canonicalProvider(candidate.provider) === preferredProvider);
     if (entry) return entry;
@@ -193,9 +201,19 @@ export function resolveRoleFromCatalog(
   const modelIds = canonicalProvider(entry.provider) === "claude" && role === "explorer"
     ? ["claude-haiku", ...preferences.modelIds]
     : preferences.modelIds;
-  const model = chooseModel(entry, modelIds, preferences.excludeHighCostAndLegacyModels);
+  const model = pickCatalogDefaultModel(entry, { preferredIds: modelIds, excludeHighCost: true });
   if (!model) return null;
   return resolveCatalogModel(entry, model, options.preferredThinking ? [options.preferredThinking, ...preferences.thinkingIds] : preferences.thinkingIds);
+}
+
+function sanitizeExplicitFeatures(features: ResolvedModelSpec["features"], entry: ProviderCatalogEntry, modelId: string) {
+  // The controls belong to the model the catalog queried.
+  if (pickCatalogDefaultModel(entry)?.id !== modelId) return features;
+  return Object.fromEntries(Object.entries(features).filter(([key, value]) => {
+    const control = entry.controls.find((item) => item.key === key);
+    if (!control) return true;
+    return control.type === "toggle" ? typeof value === "boolean" : control.choices.some((choice) => choice.value === value);
+  }));
 }
 
 function resolveExplicitModel(spec: ResolvedModelSpec, providers: readonly ProviderCatalogEntry[]): ResolvedModelSpec | null {
@@ -206,18 +224,12 @@ function resolveExplicitModel(spec: ResolvedModelSpec, providers: readonly Provi
   if (!model && entry.models.length > 0) return null;
   const validThinking = !model || model.defaultThinkingOptionId === spec.thinkingOptionId ||
     model.thinkingOptions.some(({ id }) => id === spec.thinkingOptionId);
-  const features = Object.fromEntries(Object.entries(spec.features).filter(([key, value]) => {
-    const control = entry.controls.find((item) => item.key === key);
-    // The catalog only lists controls for the provider's default model. Other models can supply additional keys.
-    if (!control) return true;
-    return control.type === "toggle" ? typeof value === "boolean" : control.choices.some((choice) => choice.value === value);
-  }));
   return {
     ...spec,
     provider: entry.provider,
     thinkingOptionId: validThinking ? spec.thinkingOptionId : "",
     modeId: entry.modes.some(({ id }) => id === spec.modeId) ? spec.modeId : "",
-    features,
+    features: sanitizeExplicitFeatures(spec.features, entry, spec.model),
   };
 }
 
@@ -250,7 +262,7 @@ export function resolveTeamMember<Configured extends TeamMember>(
     if (resolved) return withPool([resolved], "auto-matched");
     if (callerProvider) {
       return withPool([], "fallback-caller",
-        `No ready catalog model matched role ${member.roleId}. Using the caller provider ${callerProvider} without a model override.`,
+        `No ready catalog model matched role ${member.roleId}. Select an available model for the caller provider ${callerProvider}.`,
         { provider: callerProvider, model: "", thinkingOptionId: "", modeId: "", features: {} });
     }
     return withPool([], "unresolved", `No ready provider model matched role ${member.roleId}.`, { modeId: "" });
@@ -268,7 +280,7 @@ export function resolveTeamMember<Configured extends TeamMember>(
   }
   if (callerProvider) {
     return withPool([], "fallback-caller",
-      `No configured model or host catalog fallback is available. Using the caller provider ${callerProvider} without a model override.`,
+      `No configured model or host catalog fallback is available. Select an available model for the caller provider ${callerProvider}.`,
       { provider: callerProvider, model: "", thinkingOptionId: "", modeId: "", features: {} });
   }
   return withPool([], "unresolved", `Configured provider ${member.provider} and model ${member.model} are unavailable.`, { modeId: "" });

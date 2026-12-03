@@ -25,6 +25,10 @@ import {
   updateWorkspaceOverride,
   type ComposerTeamValue,
 } from "./client/team-state.ts";
+import {
+  clearSessionOverridesRpc,
+  getWorkspaceTeamStateRpc,
+} from "./shared/contracts.ts";
 import { TEAM_MANAGER_ICON } from "./shared/icon.ts";
 import { resolveEffectiveTeamConfig } from "./shared/policy.ts";
 import {
@@ -153,7 +157,7 @@ export default function contribute(client: PluginClientContext) {
     description: messages.message("slash.description"),
     argumentHint: messages.message("slash.argumentHint"),
     context: "workspace",
-    async onSubmit({ args, workspace, composers, openPanel, openSettings }) {
+    async onSubmit({ args, workspace, composers, rpc, openPanel, openSettings }) {
       const parsed = parseTeamSlashArgs(args);
 
       if (parsed.kind === "panel") {
@@ -177,9 +181,40 @@ export default function contribute(client: PluginClientContext) {
 
       if (parsed.kind === "reset-overrides") {
         if (focusedComposer) {
-          await focusedComposer.setMetadata({
-            [METADATA_KEYS.memberOverrides]: null,
-          });
+          const directAgentId = (
+            focusedComposer as { readonly agentId?: unknown }
+          ).agentId;
+          let targetAgentId =
+            typeof directAgentId === "string" && directAgentId.trim()
+              ? directAgentId.trim()
+              : null;
+
+          if (!targetAgentId && focusedComposer.context === "agent") {
+            const teamState = await rpc(getWorkspaceTeamStateRpc, {
+              workspaceId: workspace.id,
+            }).catch(() => null);
+            if (teamState) {
+              const matched = teamState.agents.find(
+                (item) => composers({ agentId: item.agentId })[0] === focusedComposer,
+              );
+              targetAgentId =
+                matched?.agentId ?? teamState.activeCommanderId ?? null;
+            }
+          }
+
+          if (targetAgentId) {
+            const cleared = await rpc(clearSessionOverridesRpc, {
+              agentId: targetAgentId,
+              clearAll: true,
+            });
+            if (!cleared.ok && cleared.error) {
+              throw new Error(cleared.error);
+            }
+          } else {
+            await focusedComposer.setMetadata({
+              [METADATA_KEYS.memberOverrides]: null,
+            });
+          }
         } else {
           openPanel("team-workspace");
         }
@@ -201,13 +236,12 @@ export default function contribute(client: PluginClientContext) {
           const val = `${COMPOSER_PRESET_PREFIX}${matched.id}` as ComposerTeamValue;
           await focusedComposer.setMetadata(buildComposerMetadataPatch(val));
         } else {
-          const nextSettings = updateWorkspaceOverride(settings, workspace.id, {
-            enabled: true,
-            presetId: matched.id,
-          });
-          await patchTeamSettings({
-            workspaceOverrides: nextSettings.workspaceOverrides,
-          });
+          await patchTeamSettings((current) => ({
+            workspaceOverrides: updateWorkspaceOverride(current, workspace.id, {
+              enabled: true,
+              presetId: matched.id,
+            }).workspaceOverrides,
+          }));
         }
         return;
       }
@@ -218,13 +252,12 @@ export default function contribute(client: PluginClientContext) {
             [METADATA_KEYS.teamEnabled]: true,
           });
         } else {
-          const nextSettings = updateWorkspaceOverride(settings, workspace.id, {
-            ...settings.workspaceOverrides[workspace.id],
-            enabled: true,
-          });
-          await patchTeamSettings({
-            workspaceOverrides: nextSettings.workspaceOverrides,
-          });
+          await patchTeamSettings((current) => ({
+            workspaceOverrides: updateWorkspaceOverride(current, workspace.id, {
+              ...current.workspaceOverrides[workspace.id],
+              enabled: true,
+            }).workspaceOverrides,
+          }));
         }
         return;
       }
@@ -235,13 +268,12 @@ export default function contribute(client: PluginClientContext) {
             buildComposerMetadataPatch(COMPOSER_OFF_VALUE),
           );
         } else {
-          const nextSettings = updateWorkspaceOverride(settings, workspace.id, {
-            ...settings.workspaceOverrides[workspace.id],
-            enabled: false,
-          });
-          await patchTeamSettings({
-            workspaceOverrides: nextSettings.workspaceOverrides,
-          });
+          await patchTeamSettings((current) => ({
+            workspaceOverrides: updateWorkspaceOverride(current, workspace.id, {
+              ...current.workspaceOverrides[workspace.id],
+              enabled: false,
+            }).workspaceOverrides,
+          }));
         }
         return;
       }
@@ -252,14 +284,13 @@ export default function contribute(client: PluginClientContext) {
           buildComposerMetadataPatch(COMPOSER_AUTO_VALUE),
         );
       } else {
-        const nextSettings = updateWorkspaceOverride(
-          settings,
-          workspace.id,
-          null,
-        );
-        await patchTeamSettings({
-          workspaceOverrides: nextSettings.workspaceOverrides,
-        });
+        await patchTeamSettings((current) => ({
+          workspaceOverrides: updateWorkspaceOverride(
+            current,
+            workspace.id,
+            null,
+          ).workspaceOverrides,
+        }));
       }
     },
   });

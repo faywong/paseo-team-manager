@@ -8,28 +8,39 @@ export function createSettingsCache(server: Pick<PluginServerContext, "registerS
   const registration = server.registerSettings(teamSettings);
   let settings = parseTeamSettings({});
   let observedUpdate = false;
+  let hasValidSettings = false;
+  let status: "loading" | "ready" | "invalid" | "error" = "loading";
   let disposed = false;
   let initialized = false;
   const listeners = new Set<SettingsListener>();
 
   const unsubscribe = registration.subscribe((state) => {
     if (disposed) return;
-    observedUpdate = true;
+    status = state.status;
     if (state.status !== "ready") return;
+    observedUpdate = true;
+    hasValidSettings = true;
     const prev = settings;
     settings = state.values;
     if (initialized && !isDeepStrictEqual(prev, settings)) {
       for (const listener of listeners) listener(settings, prev);
     }
   });
-  const ready = registration.read().then((state) => {
-    if (!disposed && !observedUpdate && state.status === "ready") settings = state.values;
+  const ready = Promise.resolve().then(() => registration.read()).then((state) => {
+    if (disposed || observedUpdate) return;
+    status = state.status;
+    if (state.status === "ready") {
+      settings = state.values;
+      hasValidSettings = true;
+    }
   }).catch(() => {
-    // Keep defaults or the latest subscribed settings if the initial read fails.
+    if (!disposed && !observedUpdate) status = "error";
   }).finally(() => { initialized = true; });
 
   return {
     getSettings: () => settings,
+    isReady: () => hasValidSettings,
+    getStatus: () => status,
     waitReady: () => ready,
     subscribe(listener: SettingsListener) {
       if (!disposed) listeners.add(listener);

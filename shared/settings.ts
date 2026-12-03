@@ -78,6 +78,12 @@ export const TeamPresetSchema = z.object({
   commanderNoDirectEdit: z.boolean().default(true),
   commanderExtraInstructions: z.string().max(4000).default(""),
   members: z.array(TeamMemberSchema).default([]),
+}).superRefine(({ members }, ctx) => {
+  const ids = new Set<string>();
+  for (const [index, { id }] of members.entries()) {
+    if (ids.has(id)) ctx.addIssue({ code: "custom", message: "Duplicate team member ID.", path: ["members", index, "id"] });
+    ids.add(id);
+  }
 });
 export const WorkspaceOverrideSchema = z.object({
   enabled: z.boolean().optional(),
@@ -219,15 +225,17 @@ export function applySessionMemberOverridesToPreset(
       const roleId = member.roleId.toLowerCase();
       if (!Object.hasOwn(overrides, roleId)) return member;
       const override = overrides[roleId];
-      const automatic = override.provider.trim().toLowerCase() === AUTO_PROVIDER;
-      const sameProvider = !automatic && override.provider.trim().toLowerCase() === member.provider.trim().toLowerCase();
+      const provider = override.provider.trim().toLowerCase();
+      const automatic = provider === AUTO_PROVIDER;
+      const matchedSpec = automatic ? undefined : getMemberModelSpecs(member).find((spec) =>
+        spec.provider.trim().toLowerCase() === provider && spec.model === override.model);
       const overridden: ParsedTeamMember = {
         ...member,
         provider: automatic ? AUTO_PROVIDER : override.provider,
         model: automatic ? "" : override.model,
-        thinkingOptionId: override.thinkingOptionId ?? (sameProvider ? member.thinkingOptionId : ""),
-        modeId: sameProvider ? member.modeId : "",
-        features: { ...(override.features ?? (sameProvider ? member.features : {})) },
+        thinkingOptionId: override.thinkingOptionId ?? matchedSpec?.thinkingOptionId ?? "",
+        modeId: matchedSpec?.modeId ?? "",
+        features: { ...(override.features ?? matchedSpec?.features ?? {}) },
         additionalModels: [],
       };
       // Keep the auto lock local to the effective preset; saved settings and RPC payloads use the regular schema.
@@ -340,8 +348,49 @@ function hasRole(member: unknown, roleId: string): boolean {
   return isSettingsRecord(member) && typeof member.roleId === "string" && member.roleId.trim().toLowerCase() === roleId;
 }
 
+function getMemberId(member: unknown): string | undefined {
+  return isSettingsRecord(member) && typeof member.id === "string" ? member.id.trim() : undefined;
+}
+
+function allocateMemberId(id: string, reserved: Set<string>): string {
+  let candidate = id;
+  for (let index = 2; reserved.has(candidate); index++) {
+    const suffix = `-${index}`;
+    candidate = `${id.slice(0, 64 - suffix.length)}${suffix}`;
+  }
+  reserved.add(candidate);
+  return candidate;
+}
+
+function addBuiltInAdvisorToV2(members: unknown[]): unknown[] {
+  if (members.some((member) => hasRole(member, "advisor"))) return members;
+  const advisor = createDefaultAdvisorMember();
+  const reserved = new Set(members.map(getMemberId).filter((id) => id !== undefined));
+  const frontendIndex = members.findIndex((member) => hasRole(member, "frontend"));
+  const insertAt = frontendIndex < 0 ? members.length : frontendIndex + 1;
+  return [
+    ...members.slice(0, insertAt),
+    { ...advisor, id: allocateMemberId(advisor.id, reserved) },
+    ...members.slice(insertAt),
+  ];
+}
+
+function deduplicateMemberIds(members: unknown[]): unknown[] {
+  const reserved = new Set(members.map(getMemberId).filter((id) => id !== undefined));
+  const seen = new Set<string>();
+  const deduplicated = members.map((member) => {
+    if (!isSettingsRecord(member)) return member;
+    const id = getMemberId(member);
+    if (!id) return member;
+    if (seen.has(id)) return { ...member, id: allocateMemberId(id, reserved) };
+    seen.add(id);
+    return member;
+  });
+  return deduplicated.every((member, index) => member === members[index]) ? members : deduplicated;
+}
+
 export function migrateTeamSettings(values: unknown, fromVersion: number): unknown {
-  if (fromVersion >= 4 || !isSettingsRecord(values) || !Array.isArray(values.presets)) return values;
+  if (fromVersion >= 5 || !isSettingsRecord(values) || !Array.isArray(values.presets)) return values;
   const originalPresets = values.presets;
   const presets = originalPresets.map((preset) => {
     if (!isSettingsRecord(preset) || !Array.isArray(preset.members)) return preset;
@@ -353,16 +402,15 @@ export function migrateTeamSettings(values: unknown, fromVersion: number): unkno
         return { ...member, model: "auto/gpt-6.2-sol" };
       });
     }
-    if (fromVersion < 3 && preset.id === "default-fullstack" && !members.some((member) => hasRole(member, "advisor"))) {
-      const frontendIndex = members.findIndex((member) => hasRole(member, "frontend"));
-      const insertAt = frontendIndex < 0 ? members.length : frontendIndex + 1;
-      members = [...members.slice(0, insertAt), createDefaultAdvisorMember(), ...members.slice(insertAt)];
+    if (fromVersion < 3 && preset.id === "default-fullstack") {
+      members = addBuiltInAdvisorToV2(members);
     }
-    if (members.some((member) => isSettingsRecord(member) && !Object.hasOwn(member, "additionalModels"))) {
+    if (fromVersion < 4 && members.some((member) => isSettingsRecord(member) && !Object.hasOwn(member, "additionalModels"))) {
       members = members.map((member) => isSettingsRecord(member) && !Object.hasOwn(member, "additionalModels")
         ? { ...member, additionalModels: [] }
         : member);
     }
+    members = deduplicateMemberIds(members);
     return members === preset.members ? preset : { ...preset, members };
   });
   return presets.every((preset, index) => preset === originalPresets[index]) ? values : { ...values, presets };
@@ -371,7 +419,7 @@ export function migrateTeamSettings(values: unknown, fromVersion: number): unkno
 export const teamSettings = defineSettings({
   id: SETTINGS_ID,
   scope: "host",
-  version: 4,
+  version: 5,
   schema: teamSettingsSchema,
   migrate: migrateTeamSettings,
 });

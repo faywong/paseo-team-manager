@@ -8,8 +8,8 @@ import {
   computeMemberConfigFingerprint, createDefaultPresets, DEFAULT_TEAM_SETTINGS, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL, parseTeamSettings,
 } from "../../shared/settings.ts";
 import { applyAgentCreateBefore, applyAgentOpenBefore } from "../hooks.ts";
-import { createRosterTool, createUpdateMemberModelTool, listCommanderDriftedSubagents } from "../tools.ts";
-import type { HostAgent, HostPaseoApi } from "../paseo-types.ts";
+import { clearCommanderSessionOverrides, createRosterTool, createUpdateMemberModelTool, listCommanderDriftedSubagents } from "../tools.ts";
+import type { HostAgent, HostAgentListOptions, HostPaseoApi } from "../paseo-types.ts";
 
 type PaseoAgent = HostAgent;
 type PaseoApi = HostPaseoApi;
@@ -97,7 +97,7 @@ test("create preserves explicit options and chooses the metadata role and prefer
   assert.equal(byDirectory?.metadata?.[METADATA_KEYS.presetId], "alternate");
   assert.equal(byDirectory?.config.model, "auto/gpt-6.2-sol");
   const withExplicitModel = applyAgentCreateBefore({ config: { ...request.config, model: "caller-model" }, metadata: request.metadata }, configured, homeDir, codexCatalog);
-  assert.equal(withExplicitModel?.config.model, "caller-model");
+  assert.equal(withExplicitModel, undefined);
 });
 
 test("create skips ordinary and unknown titles, provider mismatches and disabled enforcement", () => {
@@ -186,11 +186,16 @@ test("roster returns current settings, native create parameters and live team ch
   });
   const seenCursors: (string | undefined)[] = [];
   const paseo = {
-    agents: { list: async ({ page }: { page: { limit: number; cursor?: string } }) => {
+    agents: { list: async ({ page, filter }: HostAgentListOptions) => {
+      assert.ok(page);
+      assert.deepEqual(filter, {
+        labels: parentLabel, statuses: ["initializing", "idle", "running", "error"],
+      });
       seenCursors.push(page.cursor);
       assert.equal(page.limit, 200);
       const entries = page.cursor ? [agent("live")] : [
         agent("other-workspace", { workspaceId: "workspace-2" }),
+        agent("outside-team", { labels: { ...backendLabels, [PARENT_AGENT_ID_LABEL]: "unrelated" } }),
         agent("root", { labels: {} }),
         agent("archived", { archivedAt: "2026-11-22" }),
         agent("closed", { status: "closed" }),
@@ -227,7 +232,7 @@ test("roster returns current settings, native create parameters and live team ch
     settings: { thinkingOptionId: "xhigh", features: { service_tier: "default" } },
     labels: { [LABEL_KEYS.role]: "advisor", [LABEL_KEYS.preset]: "updated" }, recommendedTitlePrefix: "[advisor] ",
   });
-  assert.deepEqual(roster.agents.map(({ agentId }) => agentId), ["live"]);
+  assert.deepEqual(roster.agents.map(({ agentId }) => agentId), ["other-workspace", "live"]);
   assert.equal(roster.agentListError, null);
   assert.match(result.text ?? "", /团队成员[\s\S]*codex\/auto\/gpt-6\.2-sol[\s\S]*`live`/);
   assert.doesNotMatch(result.text ?? "", /"modeId"/);
@@ -275,6 +280,7 @@ test("create matches exact models before provider order and applies only the cho
     provider: "Claude", cwd, model: "claude-sonnet", modeId: "bypassPermissions", thinkingOptionId: "high", providerOptions: { compact: false },
   });
   assert.equal(create({ provider: "another", cwd }), undefined);
+  assert.equal(create({ provider: "codex", cwd, model: "pool-external" }), undefined);
   const overridden = applyAgentCreateBefore({
     config: { provider: "codex", cwd },
     metadata: { ...metadata, [METADATA_KEYS.memberOverrides]: { backend: { provider: "claude", model: "claude-sonnet" } } },
@@ -317,10 +323,18 @@ test("roster outputs candidate text and preserves the same pool in tool results 
 type AgentMetadata = NonNullable<PaseoAgent["metadata"]>;
 type ToolResult = Awaited<ReturnType<ReturnType<typeof createUpdateMemberModelTool>["execute"]>>;
 
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
 function setupSyncTools(values = settings, initialMetadata: AgentMetadata = {}, providers = syncCatalog) {
   let currentSettings = values;
   let metadata: AgentMetadata | undefined = { retained: true, ...initialMetadata };
   let listError = false;
+  let beforeWrite: (() => Promise<void>) | undefined;
+  let beforeCatalog: (() => Promise<void>) | undefined;
   const patches: AgentMetadata[] = [];
   const [preset] = values.presets;
   const agent = (id: string, overrides: Partial<PaseoAgent> = {}) => ({
@@ -331,7 +345,7 @@ function setupSyncTools(values = settings, initialMetadata: AgentMetadata = {}, 
     updatedAt: "2026-11-23T00:00:00.000Z", ...overrides,
   });
   const children = [
-    agent("child"),
+    agent("child", { workspaceId: "other-worktree" }),
     agent("front-child", { labels: { ...parentLabel, [LABEL_KEYS.role]: "frontend" } }),
     agent("other-commander-child", { labels: { [PARENT_AGENT_ID_LABEL]: "other-commander", [LABEL_KEYS.role]: "backend" } }),
     agent("closed", { status: "closed" }),
@@ -346,6 +360,7 @@ function setupSyncTools(values = settings, initialMetadata: AgentMetadata = {}, 
           refresh: async () => ({ agent: agent(id, { labels: {}, metadata }) }),
           async setMetadata(patch: AgentMetadata) {
             assert.deepEqual(Object.keys(patch), [METADATA_KEYS.memberOverrides]);
+            await beforeWrite?.();
             patches.push(patch);
             metadata = { ...metadata, ...patch };
             if (patch[METADATA_KEYS.memberOverrides] === null) delete metadata[METADATA_KEYS.memberOverrides];
@@ -362,11 +377,13 @@ function setupSyncTools(values = settings, initialMetadata: AgentMetadata = {}, 
     paseo, signal: new AbortController().signal,
     agent: { id: "commander", workspaceId, parentAgentId: null, provider: "codex", cwd, title: null, background: false, metadata: initialMetadata },
   };
-  const cache = { ensureFresh: async () => providers };
+  const cache = { ensureFresh: async () => { await beforeCatalog?.(); return providers; } };
   const updateTool = createUpdateMemberModelTool(() => currentSettings, homeDir, cache);
   const rosterTool = createRosterTool(() => currentSettings, homeDir, cache);
   return {
     context, patches, updateTool, getMetadata: () => metadata, failListing: () => { listError = true; },
+    beforeWrite: (callback: () => Promise<void>) => { beforeWrite = callback; },
+    beforeCatalog: (callback: () => Promise<void>) => { beforeCatalog = callback; },
     omitMetadata: () => { metadata = undefined; },
     saveSettings: (next: typeof currentSettings) => { currentSettings = next; },
     update: (input: unknown) => updateTool.execute(input, context),
@@ -410,9 +427,9 @@ test("the opening drift lookup is read-only, commander-scoped and bounded even i
   const [preset] = createDefaultPresets();
   preset.members[0] = { ...preset.members[0], provider: "codex", model: "gpt-5.4" };
   const fixture = setupSyncTools();
-  const commander = fixture.context.agent;
+  const commanderId = fixture.context.agent.id;
   const { resolved } = resolvePresetMembers(preset, syncCatalog);
-  const drift = await listCommanderDriftedSubagents(fixture.context.paseo, commander, homeDir, resolved, preset.id);
+  const drift = await listCommanderDriftedSubagents(fixture.context.paseo, commanderId, resolved, preset.id);
   assert.deepEqual(drift.map(({ agentId, syncStatus }) => [agentId, syncStatus]), [["child", "update-in-place"], ["front-child", "replace-provider"]]);
   assert.equal(fixture.patches.length, 0);
   let finish!: () => void;
@@ -422,12 +439,12 @@ test("the opening drift lookup is read-only, commander-scoped and bounded even i
     await new Promise<void>((resolve) => { finish = resolve; });
     return { entries: [], pageInfo: { nextCursor: "next" } };
   } } } as unknown as PaseoApi;
-  assert.deepEqual(await listCommanderDriftedSubagents(stalled, commander, homeDir, resolved, preset.id, { timeoutMs: 1 }), []);
+  assert.deepEqual(await listCommanderDriftedSubagents(stalled, commanderId, resolved, preset.id, { timeoutMs: 1 }), []);
   finish();
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(pages, 1);
   fixture.failListing();
-  assert.deepEqual(await listCommanderDriftedSubagents(fixture.context.paseo, commander, homeDir, resolved, preset.id), []);
+  assert.deepEqual(await listCommanderDriftedSubagents(fixture.context.paseo, commanderId, resolved, preset.id), []);
 });
 
 test("updating the session model persists only override metadata and reports same-provider drift to the live roster", async () => {
@@ -455,25 +472,29 @@ test("updating the session model persists only override metadata and reports sam
   assert.deepEqual(roster.sessionMemberOverrides, data.sessionMemberOverrides);
   assert.deepEqual(roster.agents.find(({ agentId }) => agentId === "child")?.updateAgentParams, updateAgentParams);
   const otherChild = roster.agents.find(({ agentId }) => agentId === "other-commander-child");
-  assert.ok(otherChild);
-  assert.equal(otherChild.syncStatus, undefined);
+  assert.equal(otherChild, undefined);
   assert.match(rosterResult.text ?? "", /当前 `codex\/auto\/gpt-6\.2-sol`[\s\S]*`update-in-place` · 目标 `codex\/gpt-5\.4`/);
 
+  const sameModel = readSyncResult(await fixture.update({ roleId: "backend", model: "gpt-5.4" }));
+  assert.equal(sameModel.sessionMemberOverrides.backend.thinkingOptionId, "high");
+  assert.deepEqual(sameModel.sessionMemberOverrides.backend.features, { trace: false });
   const modelOnly = readSyncResult(await fixture.update({ roleId: "backend", model: "auto/gpt-6.2-sol" }));
   assert.equal(modelOnly.sessionMemberOverrides.backend.model, "auto/gpt-6.2-sol");
-  assert.equal(modelOnly.sessionMemberOverrides.backend.thinkingOptionId, "high");
-  assert.deepEqual(modelOnly.sessionMemberOverrides.backend.features, { trace: false });
+  assert.equal(modelOnly.sessionMemberOverrides.backend.thinkingOptionId, undefined);
+  assert.equal(modelOnly.sessionMemberOverrides.backend.features, undefined);
   const resetOptions = readSyncResult(await fixture.update({ roleId: "backend", model: "gpt-5.4", thinkingOptionId: null, features: null }));
   assert.equal(Object.hasOwn(resetOptions.sessionMemberOverrides.backend, "thinkingOptionId"), false);
   assert.equal(Object.hasOwn(resetOptions.sessionMemberOverrides.backend, "features"), false);
 });
 
-test("cross-provider replacements leave permission unset, while same-provider overrides preserve a preset mode for new sessions", async () => {
+test("only an exact preset slot contributes a mode and all sync plans leave permission unset", async () => {
   const [preset] = createDefaultPresets();
   preset.members[0] = { ...preset.members[0], provider: "codex", model: "auto/gpt-6.2-sol", modeId: "full-access" };
   const fixture = setupSyncTools(parseTeamSettings({ presets: [preset] }));
+  const exact = readSyncResult(await fixture.update({ roleId: "backend", provider: "codex", model: "auto/gpt-6.2-sol" }));
+  assert.equal(exact.resolvedMembers[0].modeId, "full-access");
   const same = readSyncResult(await fixture.update({ roleId: "backend", provider: "codex", model: "gpt-5.4" }));
-  assert.equal(same.resolvedMembers[0].modeId, "full-access");
+  assert.equal(same.resolvedMembers[0].modeId, "");
   assert.deepEqual(same.affectedAgents[0].updateAgentParams, { agentId: "child", settings: { model: "gpt-5.4", thinkingOptionId: null } });
 
   const replacement = await fixture.update({ roleId: "backend", provider: "claude/claude-sonnet", thinkingOptionId: "high" });
@@ -512,6 +533,67 @@ test("updates to different roles serialize and clearing one or all overrides res
   await fixture.update({ roleId: "backend", provider: "auto" });
   assert.deepEqual(readSyncResult(await fixture.update({ roleId: "backend", clear: true })).sessionMemberOverrides, {});
   assert.deepEqual(fixture.patches.at(-1), { [METADATA_KEYS.memberOverrides]: null });
+});
+
+test("panel reset serializes with tool writes and skips a canceled write waiting in the same queue", async () => {
+  const fixture = setupSyncTools(settings, {
+    [METADATA_KEYS.memberOverrides]: { backend: { provider: "codex", model: "gpt-5.4" } },
+  });
+  const started = deferred();
+  const finish = deferred();
+  fixture.beforeWrite(() => {
+    started.resolve();
+    return finish.promise;
+  });
+  const update = fixture.update({ roleId: "frontend", provider: "claude/claude-sonnet" });
+  await started.promise;
+  const { paseo, agent } = fixture.context;
+  const reset = clearCommanderSessionOverrides(paseo, { agentId: agent.id, roleId: " BACKEND " }, settings, homeDir);
+  const controller = new AbortController();
+  const canceled = fixture.updateTool.execute({ roleId: "qa", provider: "auto" }, { ...fixture.context, signal: controller.signal });
+  controller.abort();
+  finish.resolve();
+  const [toolResult, resetResult, canceledResult] = await Promise.all([update, reset, canceled]);
+  const saved = readSyncResult(toolResult).sessionMemberOverrides.frontend;
+  assert.deepEqual(resetResult, { ok: true, sessionMemberOverrides: { frontend: saved }, error: null });
+  assert.deepEqual(fixture.getMetadata()?.[METADATA_KEYS.memberOverrides], { frontend: saved });
+  assert.equal(canceledResult.isError, true);
+  assert.match(canceledResult.text ?? "", /取消/);
+  assert.equal(fixture.patches.length, 2);
+});
+
+test("a cancellation during catalog lookup prevents the queued metadata write and releases the queue", async () => {
+  const fixture = setupSyncTools();
+  const started = deferred();
+  const finish = deferred();
+  fixture.beforeCatalog(() => {
+    started.resolve();
+    return finish.promise;
+  });
+  const controller = new AbortController();
+  const pending = fixture.updateTool.execute({ roleId: "backend", provider: "auto" }, { ...fixture.context, signal: controller.signal });
+  await started.promise;
+  controller.abort();
+  finish.resolve();
+  const result = await pending;
+  assert.equal(result.isError, true);
+  assert.match(result.text ?? "", /取消/);
+  assert.deepEqual(fixture.patches, []);
+  assert.equal(readSyncResult(await fixture.update({ roleId: "backend", provider: "auto" })).sessionMemberOverrides.backend.provider, "auto");
+});
+
+test("live child sync resets cleared controls only for the catalog model those controls describe", async () => {
+  const [preset] = createDefaultPresets();
+  const member = { ...preset.members[0], provider: "codex", model: "auto/gpt-6.2-sol", thinkingOptionId: "xhigh" };
+  const providers: ProviderCatalogEntry[] = [
+    { ...syncCatalog[0], controls: [{ type: "toggle", key: "trace", label: "Trace", defaultValue: false }] },
+    syncCatalog[1],
+  ];
+  const fixture = setupSyncTools(parseTeamSettings({ presets: [{ ...preset, members: [member] }] }), {}, providers);
+  const same = readSyncResult(await fixture.update({ roleId: "backend", provider: "codex/auto/gpt-6.2-sol" }));
+  assert.deepEqual(same.affectedAgents[0].updateAgentParams, { agentId: "child", settings: { features: { trace: false } } });
+  const otherModel = readSyncResult(await fixture.update({ roleId: "backend", provider: "codex/gpt-5.4" }));
+  assert.deepEqual(otherModel.affectedAgents[0].updateAgentParams, { agentId: "child", settings: { model: "gpt-5.4", thinkingOptionId: null } });
 });
 
 test("invalid selections, mode input, disabled scope and child callers cannot write override metadata", async () => {

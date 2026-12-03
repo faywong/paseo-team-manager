@@ -114,10 +114,11 @@
 ### 5.1 共享契约（`shared/`）
 
 - `shared/settings.ts`：
-  - 使用 `defineSettings`（`scope: "host"`, `version: 4`）和 Zod schema 定义持久化配置。
+  - 使用 `defineSettings`（`scope: "host"`, `version: 5`）和 Zod schema 定义持久化配置。
     - v1 先执行既有的高成本模型迁移，替换为 `auto/gpt-6.2-sol`。
-    - v2 → v3 仅在已保存的 `default-fullstack` 缺少 `advisor` 时补齐角色，优先插在 `frontend` 后，无 `frontend` 时追加到末尾。已有顾问、其他成员配置和自定义预设均保留。
+    - v2 → v3 在已保存的 `default-fullstack` 缺少 `advisor` 角色时补齐，优先插在 `frontend` 后，无 `frontend` 时追加到末尾。插入时分配未占用的稳定 ID。
     - v3 → v4 只为缺少 `additionalModels` 的成员补 `[]`。单模型成员沿用 v3 指纹的序列化与哈希格式。
+    - v4 → v5 保留预设内每个成员 ID 的首次出现，为后续冲突分配未占用的后缀。迁移幂等，模型配置指纹保持兼容。预设 schema 校验成员 ID 唯一性。
     - `enabled`: 全局是否启用团队指挥模式（默认 `true`）
     - `autoApplyToNewTopLevelAgents`: 是否对新开的顶层会话自动注入（默认 `true`）
     - `excludedDirectories`: 排除目录列表（如 `~/Downloads` 默认可配置跳过，避免闲聊目录也被当成开发项目，默认可留空或提供快捷排除提示，按设置开关决定）
@@ -141,41 +142,42 @@
 - `shared/contracts.ts`：
   - 插件 RPC 契约（`defineRpc`）：
     - `getProviderCatalogRpc`：读取当前 host 可用 providers / models / modes / features，供设置页下拉选择，避免手写 model ID。
-    - `getWorkspaceTeamStateRpc`：查询指定工作区的有效预设、当前指挥会话的覆盖以及现有团队子智能体的同步状态。
+    - `getWorkspaceTeamStateRpc` 返回工作区有效预设。工作区面板按同工作区父指挥的有效配置计算子智能体偏移，恰有一个活跃顶层指挥时同时返回 `activeCommanderId` 和该会话的覆盖。
+    - `clearSessionOverridesRpc`（`team.clear_session_overrides`）接收指挥 `agentId`，以 `roleId` 清除单角色，或以 `clearAll: true` 清除全部。返回 `ok`、最新生效的 `sessionMemberOverrides` 和可空 `error`。
     - `previewCommanderPromptRpc`：实时预览当前配置会注入给指挥的完整系统指令，方便用户调试。
     - `ResolvedModelSpec` 统一描述解析后的池成员。工作区状态、预览、实时名册和名册快照中的 `poolModels` 以当前首选为第一项。旧负载缺少该字段时解析为 `[]`。
 - `shared/prompt-builder.ts`：
   - 纯函数，生成：
-    - 指挥 `appendSystemPrompt` 包含工作纪律、常驻与按需角色，以及常驻角色的 `create_agent` 首选参数和紧凑候选列表。
+    - 指挥 `appendSystemPrompt` 包含工作纪律、常驻与按需角色。常驻成员以单行 JSON 给出 `provider`、`settings`、`labels` 和 `recommendedTitlePrefix`，共用任务参数说明和调度规则。
     - 子智能体角色 `appendSystemPrompt`（角色定位、负责范围、与指挥汇报格式）。
   - 附完整单元测试。
 
 ### 5.2 服务端（`index.server.ts` + `server/`）
 
-- `server.registerSettings(teamSettings)` 订阅并缓存最新配置。
-- `server/provider-catalog-cache.ts` 维护宿主机 Provider 目录的轻量内存缓存，首次使用最多等待 2 秒，Provider 目录变化时通过 `paseo.providers.subscribe` 失效并刷新。
-- `shared/catalog-defaults.ts` 按顺位解析自动或手动模型池。自动常规选型排除 Astra 和 Fable，仅顾问显式点名的 Astra 可进入其自动池。手动首选不可用时保留其他可用候选并维持 `explicit` 状态。目录为空时保留手动配置。
+- `server.registerSettings(teamSettings)` 订阅设置并保留最后有效快照。两类生命周期钩子在尚无有效设置时暂停注入。
+- `server/provider-catalog-cache.ts` 按规范化 `cwd` 缓存目录和抓取时间，最多 32 个作用域。钩子最多等 2 秒，随后取当前目录的缓存。提供方通知和清理递增缓存代数，在途旧请求不能写回快照。目录 RPC 复用缓存和强制刷新路径。
+- `shared/catalog-defaults.ts` 按顺位解析自动或手动模型池。常规自动选型排除 Astra 和 Fable，仅顾问点名的 Astra 可进入顾问自动池。默认模型选择复用 `pickCatalogDefaultModel` 与 `isAntigravityNativeModel`。目录控件只校验实际采集的默认模型，非默认模型保留显式特性。
 - `server.addHook("agent.create.before", ...)`:
-  - 团队策略生效且新会话显式携带 `paseo-team-manager.role` metadata 时，优先按提供方及模型匹配池内候选，其次选同提供方的第一项。选中候选只补齐缺省模型字段、思考等级、显式权限模式和特性。
+  - 0.18.x 按请求 `workspaceId` 判定策略。0.17.1 缺省时使用目录政策。策略生效且新会话显式携带 `paseo-team-manager.role` metadata 时才查询目录。指定模型时精确匹配候选，模型缺省时选同提供方的第一项，再补齐缺省字段。
 - `server.addHook("agent.open.before", ...)`:
   - 跳过 `purpose === "history"` 与 `background === true`。
   - 判断是否为子智能体：`Boolean(request.labels["paseo.parent-agent-id"])`。
-    - **若是子智能体**：读取 `request.labels["paseo-team-manager.role"]` 或 `request.metadata["paseo-team-manager.role"]`，若匹配到角色则追加角色专属 `appendSystemPrompt`。
+    - **若是子智能体**：根据角色标签或元数据追加专属指令。无本地使能且未显式关闭时，最多等待 500 毫秒读取父指挥并继承使能。预设依次取子标签、父指挥配置和子会话有效配置。子角色提示无需目录。
     - **若是顶层指挥**：全局 `enabled: false` 是硬总闸。全局开启时再按优先级计算生效状态（会话 `metadata["paseo-team-manager.enabled"]` > 工作区/目录覆盖 > 排除目录规则 > 全局 `autoApplyToNewTopLevelAgents`）。
       - 若生效，追加指挥团队编排 `appendSystemPrompt` 并挂载两个工具。
-        - `team_get_roster` 返回生效预设、成员创建参数、会话覆盖标记和工作区存活子智能体。同步计划仅针对当前指挥的子智能体。
+        - `team_get_roster` 返回生效预设、成员创建参数、会话覆盖标记与当前指挥的存活子智能体，同样覆盖派往其他工作区或 worktree 的子智能体。
         - `team_update_member_model` 根据用户要求更新一个角色，或清除一个或全部角色的会话覆盖。覆盖保存到当前指挥的 metadata，重开会话后继续生效。全局预设和其他会话保留各自设置。
-- 注册 RPC handlers（`getProviderCatalogRpc`、`getWorkspaceTeamStateRpc`、`previewCommanderPromptRpc`、`getRosterCallDetailRpc`）。
+- 面板清除 RPC 与 `team_update_member_model` 共用按指挥 ID 串行的元数据写入队列。每次写入读取最新元数据，工具在写入前检查取消状态。
 
 #### v0.3.0 子智能体同步
 
 - `in-sync` 表示现有会话与池内对应模型的思考等级及可比较的目标特性一致。
 - `update-in-place` 返回原生 `update_agent` 参数。指挥仅同步有差异的模型、思考等级和特性，保留会话上下文和当前权限模式。
 - `replace-provider` 返回原生 `create_agent` 参数。没有可复用的目标提供方会话时，指挥新建替代会话并交接摘要，保留旧会话。归档须经用户明确要求。
-- `unresolved` 表示当前角色没有可用的目标配置，需要先确认模型再同步。
+- `unresolved` 表示当前角色缺少可用目标，包括目录未就绪时的裸提供方。创建模板提示先通过 `list_providers` / `list_models` 选定模型。
 - 模型不在池内时，优先向同提供方的首个候选原地同步。跨提供方替代使用池首选，替代参数省略 `modeId`。
 
-更新工具的输入仅允许模型、提供方、思考等级、特性和重置选项。覆盖仍使用基础预设的显式提供方时，新建参数可以继承该提供方的预设模式。覆盖改用其他提供方或 Auto 时，新会话权限由 Paseo 处理。若宿主要求显式权限模式，由用户为目标提供方选择。
+更新工具的输入仅允许模型、提供方、思考等级、特性和重置选项。会话覆盖按精确的提供方与模型槽位继承缺省值，池外模型与 Auto 由 Paseo 处理权限。若宿主要求显式权限模式，由用户为目标提供方选择。目标配置省略的受控特性在现值偏离默认时恢复，默认值来自目标模型的目录控件。
 
 #### v0.3.1 设置变更与派发前同步
 
@@ -187,7 +189,7 @@
 #### v0.3.4 名册调用时间线详情
 
 - 客户端通过 `addTimelineTransformer` 识别 `team_get_roster` 并生成版本为 `1` 的 `team-roster-call` 条目，再由 `addTimelineRenderer` 渲染可展开卡片。`shared/roster-timeline.ts` 统一解析提供方返回的结构化快照与 Markdown 文本。
-- 工具保留原有文本和结构化输出，同时记录调用起止时间与快照。`team.roster_call_detail` 是只读 RPC，按会话及时间匹配历史记录，命中后绑定调用 ID。无可靠匹配时刷新当前会话，复用同一套名册构建逻辑，返回标记为 `live-fallback` 的实时快照。
+- 工具记录调用起止时间与快照。`team.roster_call_detail` 按会话及时间匹配历史记录。每条快照只能绑定一个调用 ID。无可靠匹配时刷新当前会话，返回标记为 `live-fallback` 的实时快照。
 - 历史为有界内存缓存，最多保留 100 个会话，每个会话最多 20 条快照与 50 个调用绑定，按最近使用淘汰。插件清理时释放缓存，无额外磁盘持久化。
 
 ### 5.3 客户端（`index.client.tsx` + `client/`）
