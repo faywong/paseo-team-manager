@@ -6,11 +6,72 @@ import {
 } from "../policy.ts";
 import {
   applySessionMemberOverridesToPreset, computeMemberConfigFingerprint, computeTeamSyncFingerprint, createDefaultPresets,
-  DEFAULT_TEAM_SETTINGS, filterActiveSessionMemberOverrides, formatProviderModel, LABEL_KEYS, METADATA_KEYS, migrateTeamSettings,
+  DEFAULT_TEAM_SETTINGS, filterActiveSessionMemberOverrides, formatProviderModel, getMemberModelSpecs, LABEL_KEYS, METADATA_KEYS, migrateTeamSettings,
   PARENT_AGENT_ID_LABEL, parseSessionMemberOverrides, parseTeamSettings, teamSettings, TeamMemberSchema, TeamPresetSchema,
 } from "../settings.ts";
 
 const homeDir = "/Users/tester";
+
+test("single-model fingerprints match the v3 canonical bytes and long-value hash", () => {
+  const primary = { provider: " CODEX ", model: " gpt-5.4 ", thinkingOptionId: " high ", modeId: " plan ", features: { z: false, a: "ok" } };
+  const long = { ...primary, features: { a: "顾问🚀".repeat(170) } };
+  for (const fields of [{}, { additionalModels: [] }]) {
+    assert.equal(computeMemberConfigFingerprint({ ...primary, ...fields }),
+      '{"provider":"codex","model":"gpt-5.4","thinkingOptionId":"high","modeId":"plan","features":{"a":"ok","z":false}}');
+    assert.equal(computeMemberConfigFingerprint({ ...long, ...fields }), "[780,1628940704,576220406]");
+  }
+});
+
+test("model pool validation caps candidates and rejects auto or duplicate provider and model pairs", () => {
+  const [preset] = createDefaultPresets();
+  const primary = { ...preset.members[0], provider: "Codex", model: " one " };
+  const candidate = { provider: " Claude ", model: " two " };
+  const saved = TeamMemberSchema.parse({ ...primary, additionalModels: [candidate, { provider: "codex", model: "two" }] });
+  assert.deepEqual(getMemberModelSpecs(saved), [
+    { provider: "Codex", model: "one", thinkingOptionId: "", modeId: "", features: {} },
+    { provider: "Claude", model: "two", thinkingOptionId: "", modeId: "", features: {} },
+    { provider: "codex", model: "two", thinkingOptionId: "", modeId: "", features: {} },
+  ]);
+  assert.deepEqual(getMemberModelSpecs({ ...saved, provider: " AUTO " }), []);
+  for (const additionalModels of [
+    [{ provider: "codex", model: "one" }],
+    [candidate, { provider: "claude", model: "two" }],
+    [{ provider: " aUtO ", model: "two" }],
+    Array.from({ length: 6 }, (_, index) => ({ provider: "codex", model: `model-${index}` })),
+  ]) assert.equal(TeamMemberSchema.safeParse({ ...primary, additionalModels }).success, false);
+  assert.equal(TeamMemberSchema.safeParse({ ...primary, provider: " AUTO ", additionalModels: [candidate] }).success, false);
+  assert.equal(TeamMemberSchema.safeParse({
+    ...primary, model: "group/one", additionalModels: [{ provider: "codex/group", model: "one" }],
+  }).success, false);
+});
+
+test("pool fingerprints preserve order and session overrides temporarily lock the configured pool", () => {
+  const [base] = createDefaultPresets();
+  const member = TeamMemberSchema.parse({
+    ...base.members[0], provider: "codex", model: "one",
+    additionalModels: [
+      { provider: "codex", model: "two", features: { trace: false, detail: "normal" } },
+      { provider: "claude", model: "three", modeId: "plan" },
+    ],
+  });
+  const [one, two] = member.additionalModels;
+  const fingerprint = computeMemberConfigFingerprint(member);
+  assert.equal(computeMemberConfigFingerprint({
+    ...member, additionalModels: [{ ...one, provider: " CODEX ", model: " two ", features: { detail: "normal", trace: false } }, two],
+  }), fingerprint);
+  const reordered = { ...member, additionalModels: [two, one] };
+  assert.notEqual(computeMemberConfigFingerprint(reordered), fingerprint);
+  const settings = parseTeamSettings({ presets: [{ ...base, members: [member] }] });
+  const reconfigured = parseTeamSettings({ presets: [{ ...base, members: [reordered] }] });
+  assert.notEqual(computeTeamSyncFingerprint(settings), computeTeamSyncFingerprint(reconfigured));
+  const override = { provider: "codex", model: "temporary", baseFingerprint: fingerprint };
+  const metadata = { [METADATA_KEYS.memberOverrides]: { backend: override } };
+  assert.deepEqual(resolveEffectiveTeamConfig({ settings, metadata }).preset.members[0], {
+    ...member, model: "temporary", additionalModels: [],
+  });
+  assert.deepEqual(resolveEffectiveTeamConfig({ settings }).preset.members[0], member);
+  assert.deepEqual(resolveEffectiveTeamConfig({ settings: reconfigured, metadata }).sessionMemberOverrides, {});
+});
 
 test("member fingerprints normalize Auto and key order and fit the metadata field", () => {
   const base = { ...createDefaultPresets()[0].members[0], features: { trace: false, detail: "normal" } };
@@ -96,40 +157,47 @@ test("session override parsing normalizes roles and discards malformed entries a
   }
 });
 
-test("a session override preserves the preset mode only for the same explicitly configured provider", () => {
+test("session overrides inherit defaults from the exact provider/model pair", () => {
   const [base] = createDefaultPresets();
   const backend = {
     ...base.members[0], provider: "codex", model: "gpt-5.4", modeId: "full-access",
     thinkingOptionId: "high", features: { service_tier: "default" },
+    additionalModels: [{ provider: "codex", model: "slot-two", modeId: "plan", thinkingOptionId: "low", features: { trace: true } }],
   };
   const preset = { ...base, members: [backend, ...base.members.slice(1)] };
-  const same = applySessionMemberOverridesToPreset(preset, { backend: { provider: "CODEX", model: "new" } });
-  assert.deepEqual(same.members[0], { ...backend, provider: "CODEX", model: "new" });
+  const same = applySessionMemberOverridesToPreset(preset, { backend: { provider: "CODEX", model: "gpt-5.4" } });
+  assert.deepEqual(same.members[0], { ...backend, provider: "CODEX", additionalModels: [] });
   assert.notEqual(same.members[0].features, backend.features);
   assert.equal(same.members[1], preset.members[1]);
+  const secondary = applySessionMemberOverridesToPreset(preset, { backend: { provider: "CODEX", model: "slot-two" } });
+  assert.deepEqual(secondary.members[0], { ...backend, ...backend.additionalModels[0], provider: "CODEX", additionalModels: [] });
+  for (const model of ["off-pool", "SLOT-TWO"]) {
+    const unmatched = applySessionMemberOverridesToPreset(preset, { backend: { provider: "codex", model } });
+    assert.deepEqual(unmatched.members[0], { ...backend, model, modeId: "", thinkingOptionId: "", features: {}, additionalModels: [] });
+  }
 
   const other = applySessionMemberOverridesToPreset(preset, {
     backend: { provider: "claude", model: "sonnet", thinkingOptionId: "medium", features: { trace: false } },
   });
   assert.deepEqual(other.members[0], {
-    ...backend, provider: "claude", model: "sonnet", modeId: "", thinkingOptionId: "medium", features: { trace: false },
+    ...backend, provider: "claude", model: "sonnet", modeId: "", thinkingOptionId: "medium", features: { trace: false }, additionalModels: [],
   });
   const automatic = applySessionMemberOverridesToPreset(preset, { backend: { provider: "auto", model: "ignored" } });
-  assert.deepEqual(automatic.members[0], { ...backend, provider: "auto", model: "", modeId: "", thinkingOptionId: "", features: {} });
+  assert.deepEqual(automatic.members[0], { ...backend, provider: "auto", model: "", modeId: "", thinkingOptionId: "", features: {}, additionalModels: [] });
   assert.equal(preset.members[0], backend);
 
   const settings = parseTeamSettings({ presets: [preset] });
   const metadata = { [METADATA_KEYS.memberOverrides]: { BACKEND: { provider: "claude", model: "sonnet" } } };
   const effective = resolveEffectiveTeamConfig({ settings, metadata });
   assert.deepEqual(effective.sessionMemberOverrides, { backend: { provider: "claude", model: "sonnet" } });
-  assert.deepEqual(effective.preset.members[0], { ...backend, provider: "claude", model: "sonnet", modeId: "", thinkingOptionId: "", features: {} });
+  assert.deepEqual(effective.preset.members[0], { ...backend, provider: "claude", model: "sonnet", modeId: "", thinkingOptionId: "", features: {}, additionalModels: [] });
   assert.deepEqual(resolveEffectiveTeamConfig({ settings }).preset.members[0], backend);
 });
 
 test("the host setting defines the full default team and independent snapshots", () => {
   assert.equal(teamSettings.id, "team");
   assert.equal(teamSettings.scope, "host");
-  assert.equal(teamSettings.version, 3);
+  assert.equal(teamSettings.version, 5);
   assert.equal(teamSettings.migrate, migrateTeamSettings);
   assert.deepEqual(parseTeamSettings({}), DEFAULT_TEAM_SETTINGS);
   const { defaultPresetId, presets: [preset], ...settings } = DEFAULT_TEAM_SETTINGS;
@@ -188,7 +256,33 @@ test("settings migration replaces legacy high-cost models while preserving custo
   assert.equal(migrated.presets[0].members[1].features?.custom, true);
   assert.equal(migrated.presets[0].members[2].model, "auto/gpt-6.1-terra");
   assert.equal((legacy.presets[0].members[0] as { model: string }).model, "auto/gpt-6.2-AsTrA");
-  assert.deepEqual(teamSettings.migrate!(legacy, 2), legacy);
+  assert.deepEqual(teamSettings.migrate!(legacy, 2), {
+    ...legacy,
+    presets: legacy.presets.map((preset) => ({ ...preset, members: preset.members.map((member) => ({ ...member, additionalModels: [] })) })),
+  });
+});
+
+test("v3 migration adds only missing arrays and preserves explicitly saved settings and active overrides", () => {
+  const [preset] = createDefaultPresets();
+  const { additionalModels: _defaultPool, ...backend } = {
+    ...preset.members[0], provider: "codex", model: "gpt-5.4", modeId: "plan", features: { trace: true },
+  };
+  const [,, advisor] = preset.members;
+  const explicit = { ...advisor, enabled: false, name: "My advisor", provider: "codex", model: "auto/gpt-6.2-astra" };
+  const original = { enabled: false, workspaceOverrides: { workspace: { enabled: true } }, presets: [
+    { ...preset, commanderExtraInstructions: "Keep this", members: [backend, explicit] },
+    { ...preset, id: "custom", members: [backend] },
+  ] };
+  const snapshot = structuredClone(original);
+  const migrated = migrateTeamSettings(original, 3);
+  assert.deepEqual(migrated, { ...original, presets: [
+    { ...original.presets[0], members: [{ ...backend, additionalModels: [] }, explicit] },
+    { ...original.presets[1], members: [{ ...backend, additionalModels: [] }] },
+  ] });
+  const override = { provider: "codex", model: "session-model", baseFingerprint: computeMemberConfigFingerprint(backend) };
+  assert.deepEqual(filterActiveSessionMemberOverrides(parseTeamSettings(migrated).presets[0], { backend: override }).active, { backend: override });
+  assert.deepEqual(original, snapshot);
+  assert.equal(migrateTeamSettings(migrated, 4), migrated);
 });
 
 test("v2 settings add the advisor after frontend and preserve all existing configuration", () => {
@@ -219,6 +313,47 @@ test("v2 settings keep an existing customized advisor and append when frontend i
   });
 });
 
+test("v2 advisor insertion chooses a stable ID without claiming existing member IDs", () => {
+  const [preset] = createDefaultPresets();
+  const [, frontend, advisor, reviewer] = preset.members;
+  const architect = { ...advisor, roleId: "architect", name: "Custom Architect" };
+  const other = { ...reviewer, id: "advisor-2" };
+  const saved = { ...preset, members: [frontend, architect, other] };
+  const original = { presets: [saved] };
+  const migrated = migrateTeamSettings(original, 2);
+  assert.deepEqual(parseTeamSettings(migrated).presets[0].members, [frontend, { ...advisor, id: "advisor-3" }, architect, other]);
+  assert.deepEqual(saved.members, [frontend, architect, other]);
+  assert.strictEqual(migrateTeamSettings(migrated, 2), migrated);
+});
+
+test("v4 duplicate member repair reserves existing IDs and preserves single-model fingerprints", () => {
+  const [preset] = createDefaultPresets();
+  const [backend, frontend, advisor, reviewer, qa] = preset.members;
+  const longId = "a".repeat(64);
+  const members = [
+    { ...backend, id: "advisor" },
+    advisor,
+    { ...frontend, id: "advisor-2" },
+    { ...reviewer, id: longId },
+    { ...qa, id: longId },
+  ];
+  const saved = { ...preset, members };
+  const original = { presets: [saved] };
+  const snapshot = structuredClone(original);
+  const invalid = TeamPresetSchema.safeParse(saved);
+  assert.equal(invalid.success, false);
+  if (!invalid.success) {
+    assert.deepEqual(invalid.error.issues.map(({ path }) => path), [["members", 1, "id"], ["members", 4, "id"]]);
+  }
+  const migrated = migrateTeamSettings(original, 4);
+  const repaired = parseTeamSettings(migrated).presets[0];
+  assert.deepEqual(repaired.members.map(({ id }) => id), ["advisor", "advisor-3", "advisor-2", longId, `${longId.slice(0, 62)}-2`]);
+  assert.deepEqual(repaired.members.map(computeMemberConfigFingerprint), members.map(computeMemberConfigFingerprint));
+  assert.deepEqual(original, snapshot);
+  assert.strictEqual(migrateTeamSettings(migrated, 4), migrated);
+  assert.strictEqual(migrateTeamSettings(migrated, 5), migrated);
+});
+
 test("v1 settings migrate legacy models before adding the advisor without mutating the input", () => {
   const [preset] = createDefaultPresets();
   const [backend, frontend, advisor, reviewer] = preset.members;
@@ -239,7 +374,7 @@ test("settings validate required fields, role IDs, feature values and preset pre
   const member = { id: " custom ", roleId: " Api-v2 ", name: " API ", provider: " codex ", model: " model " };
   assert.deepEqual(TeamMemberSchema.parse(member), {
     id: "custom", roleId: "Api-v2", name: "API", provider: "codex", model: "model", enabled: true,
-    thinkingOptionId: "", modeId: "", features: {}, responsibilities: "", rolePrompt: "",
+    thinkingOptionId: "", modeId: "", features: {}, additionalModels: [], responsibilities: "", rolePrompt: "",
   });
   assert.equal(TeamMemberSchema.safeParse({ ...member, roleId: "bad role" }).success, false);
   assert.equal(TeamMemberSchema.safeParse({ ...member, features: { bad: [] } }).success, false);

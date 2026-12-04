@@ -19,8 +19,9 @@ test("the commander receives both kinds of ready sync plans without permission c
     return { ...agent, ...plan, syncStatus: plan.syncStatus };
   });
   const prompt = buildCommanderPrompt({ preset, driftedSubagents });
-  const drift = prompt.split("### 待自动同步的已有子智能体")[1].split("### 可选扩展角色")[0];
-  assert.match(drift, /无需等待用户再交代换模型/);
+  const drift = prompt.split("### 待自动同步的已有子智能体")[1].split("### 按需角色")[0];
+  assert.doesNotMatch(drift, /team_get_roster|归档须用户明确要求/);
+  assert.match(prompt, /`team_get_roster`，按实时计划直接同步/);
   assert.match(drift, /当前 `codex\/old-model` · 目标 `codex\/auto\/gpt-6\.2-sol` · `update-in-place`/);
   assert.match(drift, /`update_agent` 参数 `{"agentId":"child-codex","settings":{"model":"auto\/gpt-6\.2-sol"}}`/);
   assert.match(drift, /当前 `antigravity\/old-model` · 目标 `codex\/auto\/gpt-6\.2-sol` · `replace-provider`/);
@@ -35,19 +36,23 @@ test("the commander sees the session override and uses live model sync instructi
   const preset = applySessionMemberOverridesToPreset(base, sessionMemberOverrides);
   const { resolved } = resolvePresetMembers(preset, catalog);
   const prompt = buildCommanderPrompt({ preset, resolvedMembers: resolved, sessionMemberOverrides });
-  assert.match(prompt, /前端开发[\s\S]*当前会话模型覆盖已生效[\s\S]*"provider": "codex\/auto\/gpt-6\.2-sol"/);
-  assert.match(prompt, /`team_get_roster`，以实时名册为准/);
+  assert.match(prompt, /前端开发[\s\S]*当前会话模型覆盖已生效[\s\S]*"provider":"codex\/auto\/gpt-6\.2-sol"/);
+  assert.match(prompt, /`team_get_roster`，按实时计划直接同步/);
   assert.match(prompt, /`update-in-place`.*`update_agent`.*`send_agent_prompt`/);
-  assert.match(prompt, /`replace-provider`.*交接上下文摘要并保留旧会话/);
-  assert.match(prompt, /优先选 `in-sync` 的会话.*没有可复用的目标提供方会话/);
-  assert.match(prompt, /若 Paseo 要求为目标提供方显式设置权限模式，请先让用户选择/);
-  assert.match(prompt, /`team_update_member_model`.*重开会话后继续生效/);
+  assert.match(prompt, /`replace-provider`.*交接摘要并保留旧会话.*归档须用户明确要求/);
+  assert.match(prompt, /首选 `in-sync`.*`replace-provider` 无目标提供方会话可复用才新建/);
+  assert.match(prompt, /显式权限模式由用户选/);
+  assert.match(prompt, /`team_update_member_model`.*重开仍生效/);
   assert.doesNotMatch(prompt, /"modeId"/);
 });
 
 test("the commander gets copyable native tool parameters for enabled members", () => {
   const [preset] = createDefaultPresets();
-  const resolvedMembers = resolvePresetMembers(preset, catalog).resolved;
+  const [codex, antigravity] = catalog;
+  const resolvedMembers = resolvePresetMembers(preset, [
+    { ...codex, models: [...codex.models, { ...codex.models[0], id: "auto/gpt-6.2-astra", isDefault: false }] },
+    { ...antigravity, models: [...antigravity.models, { ...antigravity.models[0], id: "gemini-4-carbon", isDefault: false }] },
+  ]).resolved;
   const prompt = buildCommanderPrompt({ preset, resolvedMembers, cwd: "/tmp/project", workspaceId: "ws-123" });
   assert.match(prompt, /当前工作区项目指挥（Commander）/);
   assert.match(prompt, /禁止直接修改项目业务源码文件/);
@@ -56,35 +61,54 @@ test("the commander gets copyable native tool parameters for enabled members", (
   assert.match(prompt, /后端开发/);
   assert.match(prompt, /前端开发/);
   assert.match(prompt, /架构顾问[\s\S]*只读提供架构方案/);
-  const [backend, frontend, advisor, ...otherExamples] = [...prompt.matchAll(/```json\n([\s\S]*?)\n```/g)]
+  const [backend, frontend, advisor, ...otherExamples] = [...prompt.matchAll(/^`({.+})`$/gm)]
     .map(([, json]) => JSON.parse(json));
   assert.deepEqual(backend, {
     provider: "codex/auto/gpt-6.2-sol",
     settings: { thinkingOptionId: "xhigh", features: { service_tier: "default" } },
     labels: { "paseo-team-manager.role": "backend", "paseo-team-manager.preset": "default-fullstack" },
-    title: "[backend] 任务标题", initialPrompt: "填写任务目标、文件边界、接口契约与验收要求。", notifyOnFinish: true,
+    recommendedTitlePrefix: "[backend] ",
   });
   assert.deepEqual(frontend, {
     provider: "antigravity/gemini-4-neon",
     settings: { thinkingOptionId: "high" },
     labels: { "paseo-team-manager.role": "frontend", "paseo-team-manager.preset": "default-fullstack" },
-    title: "[frontend] 任务标题", initialPrompt: "填写任务目标、文件边界、接口契约与验收要求。", notifyOnFinish: true,
+    recommendedTitlePrefix: "[frontend] ",
   });
   assert.deepEqual(advisor, {
-    provider: "antigravity/gemini-4-neon",
+    provider: "antigravity/gemini-4-carbon",
     settings: { thinkingOptionId: "high" },
     labels: { "paseo-team-manager.role": "advisor", "paseo-team-manager.preset": "default-fullstack" },
-    title: "[advisor] 任务标题", initialPrompt: "填写任务目标、文件边界、接口契约与验收要求。", notifyOnFinish: true,
+    recommendedTitlePrefix: "[advisor] ",
   });
   assert.deepEqual(otherExamples, []);
   assert.doesNotMatch(prompt, /"modeId"/);
-  const optional = prompt.split("### 可选扩展角色")[1];
-  for (const text of ["默认未启用", "reviewer", "qa", "explorer"]) assert.ok(optional.includes(text));
+  assert.match(prompt, /### 常驻团队成员\n`create_agent`.*`title`.*`recommendedTitlePrefix`.*`initialPrompt`.*`notifyOnFinish: true`/);
+  assert.equal([...prompt.matchAll(/`initialPrompt`/g)].length, 1);
+  const onDemand = prompt.split("### 按需角色")[1];
+  for (const text of ["按任务或用户要求启用。", "reviewer", "qa", "explorer"]) assert.ok(onDemand.includes(text));
+  const advisorText = prompt.split("#### 架构顾问")[1].split("### 按需角色")[0];
+  assert.match(advisorText, /`\n\n候选模型池.*\n- 候选 2：`\{"provider":"codex\/auto\/gpt-6\.2-astra","settings":\{"thinkingOptionId":"xhigh","features":\{"service_tier":"default"\}\}\}`/);
+  assert.equal([...prompt.matchAll(/^- 候选 /gm)].length, 1);
   for (const text of ["create_agent", "send_agent_prompt", "team_get_roster", "Subagents", "worktree", "避免循环轮询"]) {
     assert.ok(prompt.includes(text));
   }
   assert.match(prompt, /provider\/model/);
-  assert.match(prompt, /禁止擅自升级或切换为 `astra`、`fable` 等高成本模型/);
+  assert.match(prompt, /首选或候选.*严禁擅用池外 `astra`、`fable` 等高成本模型/);
+});
+
+test("candidate lines include only the provider and settings present on that candidate", () => {
+  const [preset] = createDefaultPresets();
+  const member = {
+    ...preset.members[0], provider: "codex", model: "one", modeId: "full-access",
+    additionalModels: [
+      { provider: "claude", model: "two", modeId: "", thinkingOptionId: "", features: {} },
+      { provider: "codex", model: "three", modeId: "plan", thinkingOptionId: "", features: {} },
+    ],
+  };
+  const prompt = buildCommanderPrompt({ preset: { ...preset, members: [member] } });
+  assert.match(prompt, /^- 候选 2：`\{"provider":"claude\/two"\}`$/m);
+  assert.match(prompt, /^- 候选 3：`\{"provider":"codex\/three","settings":\{"modeId":"plan"\}\}`$/m);
 });
 
 test("commander examples carry permission modes only for the explicitly selected provider", () => {
@@ -93,7 +117,7 @@ test("commander examples carry permission modes only for the explicitly selected
   const configured = { ...preset, members: [member] };
   const explicit = resolvePresetMembers(configured, catalog).resolved;
   assert.equal(buildMemberCreateAgentParams(explicit[0].member, preset.id).settings.modeId, "full-access");
-  assert.match(buildCommanderPrompt({ preset: configured, resolvedMembers: explicit }), /"modeId": "full-access"/);
+  assert.match(buildCommanderPrompt({ preset: configured, resolvedMembers: explicit }), /"modeId":"full-access"/);
 
   const fallback = resolvePresetMembers(configured, [catalog[1]]).resolved;
   assert.equal(fallback[0].status, "fallback-host");
@@ -108,11 +132,11 @@ test("the commander keeps completion callbacks one-way and stops acknowledgement
   const [preset] = createDefaultPresets();
   const prompt = buildCommanderPrompt({ preset });
   const callbackRule = prompt.match(/^5\. .+$/m)?.[0] ?? "";
-  assert.match(callbackRule, /派发时设置 `notifyOnFinish: true`.*单向「父等子」/);
-  assert.match(callbackRule, /子智能体结束本轮会自动回传最终结果/);
-  assert.match(callbackRule, /禁止要求子智能体再以 `notifyOnFinish: true` 反向调用 `send_agent_prompt`/);
-  assert.match(callbackRule, /主动发消息，必须显式传 `notifyOnFinish: false`/);
-  assert.match(callbackRule, /仅含确认或收尾.*无后续任务.*不要再.*回发消息.*防止双向回声死循环/);
+  assert.match(callbackRule, /派发用 `notifyOnFinish: true`.*单向「父等子」/);
+  assert.match(callbackRule, /子结束自动回传/);
+  assert.match(callbackRule, /禁让子用 `notifyOnFinish: true` 反向 `send_agent_prompt`/);
+  assert.match(callbackRule, /主动发消息须显式传 `notifyOnFinish: false`/);
+  assert.match(callbackRule, /无新任务的确认或收尾不回发，防止回声死循环/);
 });
 
 test("commander can make small changes when configured and receives trimmed extra instructions", () => {
@@ -122,7 +146,7 @@ test("commander can make small changes when configured and receives trimmed extr
   } });
   assert.match(prompt, /可自行处理小型修改/);
   assert.doesNotMatch(prompt, /禁止直接修改/);
-  assert.match(prompt, /当前预设没有已启用成员/);
+  assert.match(prompt, /当前预设没有常驻成员/);
   assert.ok(prompt.endsWith("### 补充指令\n\n使用中文汇报。"));
   assert.doesNotMatch(buildCommanderPrompt({ preset: { ...preset, commanderExtraInstructions: " \n " } }), /补充指令/);
 });
@@ -136,6 +160,19 @@ test("the member template omits blank options and supplies a title prefix", () =
     labels: { "paseo-team-manager.role": "backend", "paseo-team-manager.preset": "default-fullstack" },
     recommendedTitlePrefix: "[backend] ",
   });
+});
+
+test("fallback callers and incomplete specifications require model discovery and omit permission mode", () => {
+  const [preset] = createDefaultPresets();
+  const fallback = resolveTeamMember(preset.members[0], [], "codex");
+  const blank = { ...fallback.member, model: "  ", modeId: "full-access" };
+  const placeholder = "<请先调用 list_providers / list_models 选择 codex 的可用模型>";
+  assert.equal(buildMemberCreateAgentParams(blank, preset.id).provider, placeholder);
+  assert.deepEqual(buildMemberCreateAgentParams(blank, preset.id).settings, {});
+  assert.equal(buildMemberCreateAgentParams({ ...blank, model: "model" }, preset.id, "fallback-caller").provider, placeholder);
+  const prompt = buildCommanderPrompt({ preset, resolvedMembers: [fallback] });
+  assert.ok(prompt.includes(`"provider":"${placeholder}"`));
+  assert.doesNotMatch(prompt, /"provider":"codex"|"modeId"/);
 });
 
 test("the child prompt contains role duties, file boundaries and reporting", () => {

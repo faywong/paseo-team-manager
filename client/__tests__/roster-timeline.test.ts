@@ -16,6 +16,7 @@ import {
   getAgentStatusLabelKey,
   getAgentSyncStatusTone,
   getHeaderSummaryTone,
+  getRosterMemberPoolSpecs,
   groupRosterMembers,
   isPendingSyncStatus,
   shouldAutoFetchRosterDetail,
@@ -330,6 +331,25 @@ describe("roster snapshot grouping and summary helpers", () => {
     assert.equal(failedState.kind, "failed");
     assert.equal(getHeaderSummaryTone(failedState), "statusDanger");
 
+    // Even when the user manually views the current live roster, failed/canceled headers stay protected
+    const failedWithManualSnapshot = describeRosterCardHeaderState({
+      status: "failed",
+      snapshot,
+      hasEmbeddedText: false,
+      hasError: false,
+    });
+    assert.equal(failedWithManualSnapshot.kind, "failed");
+    assert.equal(getHeaderSummaryTone(failedWithManualSnapshot), "statusDanger");
+
+    const canceledWithSnapshot = describeRosterCardHeaderState({
+      status: "canceled",
+      snapshot,
+      hasEmbeddedText: false,
+      hasError: false,
+    });
+    assert.equal(canceledWithSnapshot.kind, "canceled");
+    assert.equal(getHeaderSummaryTone(canceledWithSnapshot), "foregroundMuted");
+
     const lazyState = describeRosterCardHeaderState({
       status: "completed",
       snapshot: null,
@@ -452,12 +472,105 @@ describe("status tones, config formatting, timestamps, and auto-fetch guard", ()
     );
     assert.equal(
       shouldAutoFetchRosterDetail({
+        status: "failed",
+        embeddedSnapshot: null,
+        embeddedText: null,
+        errorText: null,
+      }),
+      false,
+    );
+    assert.equal(
+      shouldAutoFetchRosterDetail({
         status: "canceled",
         embeddedSnapshot: null,
         embeddedText: null,
         errorText: null,
       }),
       false,
+    );
+  });
+
+  it("extracts multi-model pool specs and falls back cleanly for legacy snapshots without poolModels", () => {
+    const dualPoolMember = makeMember({
+      roleId: "advisor",
+      name: "Architecture Advisor",
+      status: "auto-matched",
+      provider: "antigravity",
+      model: "gemini-4-carbon",
+      thinkingOptionId: "high",
+      modeId: "",
+      poolModels: [
+        {
+          provider: "antigravity",
+          model: "gemini-4-carbon",
+          thinkingOptionId: "high",
+          modeId: "",
+          features: {},
+        },
+        {
+          provider: "codex",
+          model: "auto/gpt-6.2-astra",
+          thinkingOptionId: "xhigh",
+          modeId: "",
+          features: { service_tier: "default" },
+        },
+      ],
+    });
+    assert.deepEqual(getRosterMemberPoolSpecs(dualPoolMember), dualPoolMember.poolModels);
+
+    // Legacy snapshot member omitting poolModels builds 1-item fallback spec
+    const legacyMember = makeMember({
+      provider: "codex",
+      model: "gpt-5.4",
+      thinkingOptionId: "high",
+      modeId: "read-only",
+      poolModels: undefined,
+    });
+    assert.deepEqual(getRosterMemberPoolSpecs(legacyMember), [
+      {
+        provider: "codex",
+        model: "gpt-5.4",
+        thinkingOptionId: "high",
+        modeId: "read-only",
+        features: {},
+      },
+    ]);
+
+    // Unresolved auto member without poolModels returns empty array
+    const unresolvedAuto = makeMember({
+      provider: "auto",
+      model: "",
+      thinkingOptionId: "",
+      modeId: "",
+      poolModels: [],
+    });
+    assert.deepEqual(getRosterMemberPoolSpecs(unresolvedAuto), []);
+
+    // Embedded multi-model snapshot round-trips through transformRosterToolCall
+    const embeddedItem: ToolCallTimelineItem = {
+      type: "tool_call",
+      callId: "call-multi-pool",
+      name: "team_get_roster",
+      status: "completed",
+      error: null,
+      detail: {
+        type: "unknown",
+        input: {},
+        output: {
+          structuredContent: makeSnapshot({ members: [dualPoolMember] }),
+        },
+      },
+    };
+    const transformed = transformRosterToolCall({
+      item: embeddedItem,
+      phase: "complete",
+    });
+    assert.ok(transformed);
+    const parsed = RosterTimelineItemDataSchema.parse(transformed.items[0].data);
+    assert.equal(parsed.embeddedSnapshot?.members[0]?.poolModels.length, 2);
+    assert.deepEqual(
+      parsed.embeddedSnapshot?.members[0]?.poolModels[1],
+      dualPoolMember.poolModels?.[1],
     );
   });
 });

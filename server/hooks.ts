@@ -1,9 +1,27 @@
 import type { AgentToolDefinition, PluginHookRequests } from "@getpaseo/plugin/server";
 import { resolvePresetMembers, resolveTeamMember } from "../shared/catalog-defaults.ts";
 import type { ProviderCatalogEntry } from "../shared/contracts.ts";
-import { findMemberByRole, isSubagentLabels, resolveEffectiveTeamConfig, resolveSubagentRoleId } from "../shared/policy.ts";
+import { findMemberByRole, isSubagentLabels, resolveEffectiveTeamConfig, resolveSubagentRoleId, type EffectiveTeamConfig } from "../shared/policy.ts";
 import { buildCommanderPrompt, buildSubagentRolePrompt, type DriftedSubagentPromptItem } from "../shared/prompt-builder.ts";
 import { LABEL_KEYS, METADATA_KEYS, type TeamSettingsValues } from "../shared/settings.ts";
+
+export function resolveAgentCreateMember(
+  request: PluginHookRequests["agent.create.before"],
+  settings: TeamSettingsValues,
+  homeDir: string,
+) {
+  if (!settings.enabled || !settings.enforceMemberDefaultsOnCreate) return;
+  const { config, metadata } = request;
+  const metadataRole = metadata?.[METADATA_KEYS.roleId];
+  if (typeof metadataRole !== "string" || !metadataRole.trim()) return;
+  const roleId = metadataRole.trim().toLowerCase();
+  // The 0.17.1 hook type predates workspaceId.
+  const scopedRequest = request as { workspaceId?: string | null; config: { workspaceId?: string | null } };
+  const workspaceId = scopedRequest.workspaceId ?? scopedRequest.config.workspaceId;
+  const effective = resolveEffectiveTeamConfig({ settings, workspaceId, cwd: config.cwd, metadata, homeDir });
+  if (!effective.enabled) return;
+  return findMemberByRole(settings, roleId, effective.preset);
+}
 
 export function applyAgentCreateBefore(
   request: PluginHookRequests["agent.create.before"],
@@ -11,33 +29,28 @@ export function applyAgentCreateBefore(
   homeDir: string,
   catalogProviders: readonly ProviderCatalogEntry[] = [],
 ): PluginHookRequests["agent.create.before"] | undefined {
-  if (!settings.enabled || !settings.enforceMemberDefaultsOnCreate) return;
-  const { config, metadata } = request;
-  const metadataRole = metadata?.[METADATA_KEYS.roleId];
-  if (typeof metadataRole !== "string" || !metadataRole.trim()) return;
-  const roleId = metadataRole.trim().toLowerCase();
-  if (!roleId) return;
-
-  const effective = resolveEffectiveTeamConfig({ settings, cwd: config.cwd, metadata, homeDir });
-  if (!effective.enabled) return;
-  const match = findMemberByRole(settings, roleId, effective.presetId);
+  const match = resolveAgentCreateMember(request, settings, homeDir);
   if (!match) return;
+  const { config, metadata } = request;
   const resolved = resolveTeamMember(match.member, catalogProviders, config.provider);
-  if (config.provider !== resolved.member.provider) return;
+  const provider = config.provider.trim().toLowerCase();
+  const providerPool = resolved.resolvedPool.filter((spec) => spec.provider.trim().toLowerCase() === provider);
+  const model = config.model?.trim();
+  const candidate = model ? providerPool.find((spec) => spec.model === model) : providerPool[0];
+  if (!candidate) return;
 
-  const { member } = resolved;
-  const { preset } = match;
+  const { member, preset } = match;
   const providerOptions = config.providerOptions ?? {};
-  const missingFeatures = Object.entries(member.features).filter(([key]) =>
+  const missingFeatures = Object.entries(candidate.features).filter(([key]) =>
     !Object.prototype.hasOwnProperty.call(providerOptions, key) || providerOptions[key] === undefined,
   );
   return {
     ...request,
     config: {
       ...config,
-      ...(config.model === undefined && member.model ? { model: member.model } : {}),
-      ...(config.modeId === undefined && member.modeId ? { modeId: member.modeId } : {}),
-      ...(config.thinkingOptionId === undefined && member.thinkingOptionId ? { thinkingOptionId: member.thinkingOptionId } : {}),
+      ...(!model && candidate.model ? { model: candidate.model } : {}),
+      ...(config.modeId === undefined && candidate.modeId ? { modeId: candidate.modeId } : {}),
+      ...(config.thinkingOptionId === undefined && candidate.thinkingOptionId ? { thinkingOptionId: candidate.thinkingOptionId } : {}),
       ...(missingFeatures.length ? { providerOptions: { ...providerOptions, ...Object.fromEntries(missingFeatures) } } : {}),
     },
     metadata: {
@@ -55,6 +68,7 @@ export function applyAgentOpenBefore(
   homeDir: string,
   catalogProviders: readonly ProviderCatalogEntry[] = [],
   driftedSubagents: readonly DriftedSubagentPromptItem[] = [],
+  parentEffective?: EffectiveTeamConfig | null,
 ): PluginHookRequests["agent.open.before"] | undefined {
   if (request.purpose === "history" || request.background) return;
   const { labels, metadata, cwd, workspaceId } = request;
@@ -62,16 +76,15 @@ export function applyAgentOpenBefore(
   const prompts = request.appendSystemPrompt ?? [];
 
   if (isSubagentLabels(labels)) {
-    if (!settings.enabled) return;
-    if (!effective.enabled) return;
+    if (!settings.enabled || metadata?.[METADATA_KEYS.teamEnabled] === false) return;
+    if (!effective.enabled && !parentEffective?.enabled) return;
     const roleId = resolveSubagentRoleId({ labels, metadata });
     if (!roleId) return;
     // Creation can infer a metadata preset before it has access to the caller's labels.
     const labeledPreset = settings.presets.find((preset) => preset.id === labels[LABEL_KEYS.preset]?.trim());
-    const match = findMemberByRole(settings, roleId, labeledPreset?.id ?? effective.presetId);
+    const match = findMemberByRole(settings, roleId, labeledPreset?.id ?? parentEffective?.presetId ?? effective.presetId);
     if (!match) return;
-    const resolved = resolveTeamMember(match.member, catalogProviders, request.provider);
-    return { ...request, appendSystemPrompt: [...prompts, buildSubagentRolePrompt({ preset: match.preset, member: resolved.member, cwd })] };
+    return { ...request, appendSystemPrompt: [...prompts, buildSubagentRolePrompt({ ...match, cwd })] };
   }
 
   if (!effective.enabled) return;

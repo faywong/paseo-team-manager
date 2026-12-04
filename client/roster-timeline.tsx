@@ -20,13 +20,17 @@ import type {
 import { formatProviderModel } from "../shared/settings.ts";
 import { messages } from "./messages.ts";
 import {
+  getPoolBadgePalette,
+  ModelPoolPillsList,
+} from "./model-spec-pills.tsx";
+import {
   describeRosterCardHeaderState,
   formatLocalTimeHms,
-  formatRosterMemberConfig,
   getAgentRuntimeStatusTone,
   getAgentStatusLabelKey,
   getAgentSyncStatusTone,
   getHeaderSummaryTone,
+  getRosterMemberPoolSpecs,
   groupRosterMembers,
   isPendingSyncStatus,
   shouldAutoFetchRosterDetail,
@@ -152,6 +156,7 @@ export function TeamRosterTimelineCard({
       : data.embeddedText
         ? "embedded"
         : null;
+  const isCallFailed = data.status === "failed";
   const effectiveError = rpcError ?? data.errorText ?? null;
 
   const headerState = useMemo(
@@ -453,14 +458,32 @@ export function TeamRosterTimelineCard({
     [theme, layout.compact, layout.platform],
   );
 
-  const renderPill = (label: string, color: string) => (
-    <View style={[styles.pill, { borderColor: color }]}>
+  const poolBadgePalette = useMemo(
+    () => getPoolBadgePalette(theme.colors.surface0, theme.colors.foreground),
+    [theme.colors.surface0, theme.colors.foreground],
+  );
+
+  const renderPill = (
+    label: string,
+    color: string,
+    backgroundColor?: string,
+    borderColor?: string,
+  ) => (
+    <View
+      style={[
+        styles.pill,
+        {
+          borderColor: borderColor ?? color,
+          ...(backgroundColor ? { backgroundColor } : null),
+        },
+      ]}
+    >
       <Text style={[styles.pillText, { color }]}>{label}</Text>
     </View>
   );
 
   const renderMemberCard = (member: RosterSnapshotMember, isOptional: boolean) => {
-    const configSummary = formatRosterMemberConfig(member, locale);
+    const poolSpecs = getRosterMemberPoolSpecs(member);
     const isFallback =
       member.status === "fallback-host" || member.status === "fallback-caller";
 
@@ -478,6 +501,14 @@ export function TeamRosterTimelineCard({
                 theme.colors.accent,
               )
             : null}
+          {poolSpecs.length > 1
+            ? renderPill(
+                t("rosterTimeline.poolCountBadge", { count: poolSpecs.length }),
+                poolBadgePalette.text,
+                poolBadgePalette.bg,
+                poolBadgePalette.border,
+              )
+            : null}
           {member.status === "auto-matched"
             ? renderPill(t("rosterTimeline.autoBadge"), theme.colors.accent)
             : isFallback
@@ -493,9 +524,23 @@ export function TeamRosterTimelineCard({
                 : null}
         </View>
 
-        <Text style={isOptional ? styles.mutedText : styles.itemMeta}>
-          {configSummary || t("panel.autoUnresolvedHint")}
-        </Text>
+        {poolSpecs.length > 0 ? (
+          <ModelPoolPillsList
+            specs={poolSpecs}
+            theme={theme}
+            compact={layout.compact}
+            locale={locale}
+            primaryLabel={t("settings.members.primaryRankLabel")}
+            candidateLabel={(index) =>
+              t("settings.members.candidateRankLabel", { index })
+            }
+            muted={isOptional}
+          />
+        ) : (
+          <Text style={isOptional ? styles.mutedText : styles.itemMeta}>
+            {t("panel.autoUnresolvedHint")}
+          </Text>
+        )}
 
         {member.fallbackReason ? (
           <Text style={styles.warningText}>{member.fallbackReason}</Text>
@@ -556,7 +601,7 @@ export function TeamRosterTimelineCard({
             contentContainerStyle={styles.bodyContent}
             nestedScrollEnabled
           >
-            {effectiveError ? (
+            {isCallFailed || effectiveError ? (
               <View style={styles.errorBox}>
                 <View style={styles.errorHeader}>
                   <Icon
@@ -565,11 +610,19 @@ export function TeamRosterTimelineCard({
                     color={theme.colors.statusDanger}
                   />
                   <Text style={styles.errorTitle}>
-                    {t("rosterTimeline.errorTitle")}
+                    {isCallFailed
+                      ? t("rosterTimeline.failedSummary")
+                      : t("rosterTimeline.errorTitle")}
                   </Text>
                 </View>
-                <Text style={styles.dangerText}>{effectiveError}</Text>
-                {renderRefreshButton(t("rosterTimeline.retryAction"))}
+                <Text style={styles.dangerText}>
+                  {effectiveError ?? t("rosterTimeline.failedDetailFallback")}
+                </Text>
+                {renderRefreshButton(
+                  isCallFailed
+                    ? t("rosterTimeline.viewCurrentRosterAction")
+                    : t("rosterTimeline.retryAction"),
+                )}
               </View>
             ) : null}
 
@@ -786,7 +839,7 @@ export function TeamRosterTimelineCard({
                   </Text>
                 </View>
               </View>
-            ) : !isWaiting && !effectiveError ? (
+            ) : !isWaiting && !effectiveError && !isCallFailed ? (
               <View style={styles.section}>
                 <Text style={styles.mutedText}>
                   {data.status === "canceled"

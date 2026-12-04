@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { findSvgIconProblem } from "@getpaseo/plugin";
-import { evaluateSubagentSync, resolvePresetMembers, resolveRoleFromCatalog, resolveTeamMember } from "../catalog-defaults.ts";
+import { evaluateSubagentSync, isAntigravityNativeModel, pickCatalogDefaultModel, resolvePresetMembers, resolveRoleFromCatalog, resolveTeamMember } from "../catalog-defaults.ts";
 import { TEAM_MANAGER_ICON } from "../icon.ts";
-import { createDefaultPresets } from "../settings.ts";
+import { applySessionMemberOverridesToPreset, createDefaultPresets, getMemberModelSpecs, TeamMemberSchema } from "../settings.ts";
 import type { ProviderCatalogEntry } from "../contracts.ts";
 
 function catalogEntry(provider: string, models: ProviderCatalogEntry["models"], options: Partial<ProviderCatalogEntry> = {}): ProviderCatalogEntry {
@@ -100,6 +100,54 @@ test("a sync plan suggests a replacement for a different provider and handles un
   }
 });
 
+test("bare caller providers and whitespace-only model targets never produce an in-sync plan", () => {
+  const [preset] = createDefaultPresets();
+  const member = preset.members[0];
+  const agent = { agentId: "child", roleId: member.roleId, provider: "codex", model: null, thinkingOptionId: null };
+  for (const target of [
+    resolveTeamMember(member, [], "codex"),
+    resolveTeamMember({ ...member, provider: "codex", model: "  " }, []),
+  ]) {
+    const plan = evaluateSubagentSync(agent, target, preset.id);
+    assert.equal(plan.syncStatus, "unresolved");
+    assert.equal(plan.targetProviderModel, null);
+    assert.equal(plan.updateAgentParams, null);
+    assert.equal(plan.createAgentParams, null);
+  }
+});
+
+test("sync restores omitted controlled features to their defaults and preserves explicit and unrelated values", () => {
+  const [preset] = createDefaultPresets();
+  const target = resolveTeamMember({
+    ...preset.members[0], provider: "codex", model: "gpt-5.4", modeId: "full-access", features: { trace: false },
+  }, [codex]);
+  const agent = {
+    agentId: "child", roleId: "backend", provider: "codex", model: "gpt-5.4", thinkingOptionId: null,
+    options: { service_tier: "priority", fast_mode: true, trace: true, custom: 3, unchanged: false },
+  };
+  const defaults = { service_tier: "default", fast_mode: false, trace: true, unchanged: false, absent: "default" };
+  assert.deepEqual(evaluateSubagentSync(agent, target, preset.id, defaults).updateAgentParams, {
+    agentId: "child", settings: { features: { trace: false, service_tier: "default", fast_mode: false } },
+  });
+  const synced = { ...agent, options: { ...agent.options, trace: false, service_tier: "default", fast_mode: false } };
+  assert.equal(evaluateSubagentSync(synced, target, preset.id, defaults).syncStatus, "in-sync");
+});
+
+test("the shared default picker filters retired, foreign and non-selectable models", () => {
+  const foreign = { id: "claude-sonnet", isDefault: true };
+  const retired = { id: "gemini-3.8-flash", isDefault: true };
+  const hidden = { id: "gemini-hidden", isSelectable: false };
+  const native = { id: "gemini-4-carbon" };
+  assert.equal(isAntigravityNativeModel(foreign), false);
+  assert.equal(isAntigravityNativeModel(retired), false);
+  assert.equal(isAntigravityNativeModel(native), true);
+  assert.equal(pickCatalogDefaultModel({ provider: " Antigravity ", models: [foreign, retired, hidden, native] }), native);
+  assert.equal(pickCatalogDefaultModel({ provider: "antigravity", models: [retired, foreign] }), undefined);
+  assert.equal(pickCatalogDefaultModel({ provider: "other", models: [retired, native] }), native);
+  assert.equal(pickCatalogDefaultModel(codex, { preferredIds: ["gpt-5.4"] })?.id, "gpt-5.4");
+  assert.equal(pickCatalogDefaultModel(codex, { preferredIds: ["auto/gpt-6.2-astra"], excludeHighCost: true })?.id, "auto/gpt-6.2-sol");
+});
+
 test("the brand icon is a valid self-contained inline SVG", () => {
   assert.equal(findSvgIconProblem(TEAM_MANAGER_ICON.svg), null);
   assert.match(TEAM_MANAGER_ICON.svg, /viewBox="0 0 24 24"/);
@@ -118,26 +166,35 @@ test("the default roles resolve across Magpie Codex and Antigravity", () => {
   assert.deepEqual([byRole.get("backend")?.member.features, byRole.get("frontend")?.member.features], [{ service_tier: "default" }, {}]);
   assert.deepEqual([byRole.get("frontend")?.member.model, byRole.get("explorer")?.member.model], ["gemini-4-neon", "gemini-4-hydrogen"]);
   assert.equal(byRole.get("frontend")?.member.thinkingOptionId, "high");
-  assert.equal(byRole.get("advisor")?.member.thinkingOptionId, "xhigh");
+  assert.equal(byRole.get("advisor")?.member.thinkingOptionId, "high");
   assert.equal(byRole.get("explorer")?.member.thinkingOptionId, "medium");
   for (const item of resolved) {
     assert.equal(item.status, "auto-matched");
     assert.equal(item.member.modeId, "");
   }
-  const serialized = JSON.stringify(resolved);
+  const serialized = JSON.stringify(resolved.filter(({ member }) => member.roleId !== "advisor"));
   assert.doesNotMatch(serialized, /astra|fable|gemini-3\.8-flash|claude/i);
 });
 
-test("the advisor and its aliases prefer native Gemini with the highest supported thinking tier", () => {
+test("the advisor and its aliases resolve the ordered default pool with independent settings", () => {
+  const advisor = createDefaultPresets()[0].members[2];
+  const pool = [
+    { provider: "antigravity", model: "gemini-4-carbon", thinkingOptionId: "high", modeId: "", features: {} },
+    { provider: "codex", model: "auto/gpt-6.2-astra", thinkingOptionId: "xhigh", modeId: "", features: { service_tier: "default" } },
+  ];
   for (const role of ["advisor", " Architect ", "consultant", "second-opinion"]) {
-    assert.deepEqual(resolveRoleFromCatalog(role, [codex, claude, antigravity]), {
-      provider: "antigravity", model: "gemini-4-neon", thinkingOptionId: "xhigh", modeId: "", features: {},
-    });
+    const result = resolveTeamMember({ ...advisor, roleId: role, modeId: "full-access" }, [codex, claude, antigravity]);
+    assert.equal(result.status, "auto-matched");
+    assert.equal(result.fallbackReason, null);
+    assert.deepEqual(result.resolvedPool, pool);
+    assert.deepEqual(getMemberModelSpecs(result.member), pool);
   }
-  const noNeon = { ...antigravity, models: antigravity.models.filter(({ id }) => id !== "gemini-4-neon") };
-  assert.deepEqual(resolveRoleFromCatalog("advisor", [codex, noNeon]), {
-    provider: "antigravity", model: "gemini-4-carbon", thinkingOptionId: "high", modeId: "", features: {},
-  });
+  assert.deepEqual(resolveTeamMember(advisor, [codex]).resolvedPool, [pool[1]]);
+  assert.deepEqual(resolveTeamMember(advisor, [antigravity]).resolvedPool, [pool[0]]);
+  const [preset] = createDefaultPresets();
+  const locked = applySessionMemberOverridesToPreset(preset, { advisor: { provider: "auto", model: "" } });
+  assert.deepEqual(resolvePresetMembers(locked, [codex, antigravity]).resolved[2].resolvedPool, [pool[0]]);
+  assert.deepEqual(resolvePresetMembers(preset, [codex, antigravity]).resolved[2].resolvedPool, pool);
 });
 
 test("the advisor uses Codex before Claude and falls back to the host's affordable default without Magpie", () => {
@@ -152,6 +209,17 @@ test("the advisor uses Codex before Claude and falls back to the host's affordab
   assert.deepEqual(resolveRoleFromCatalog("advisor", [claude, nativeCodex]), {
     provider: "codex", model: "gpt-5.4", thinkingOptionId: "high", modeId: "", features: {},
   });
+  const advisor = createDefaultPresets()[0].members[2];
+  const ordinaryHost = [
+    { ...antigravity, models: antigravity.models.map((model) => model.id === "gemini-4-carbon" ? { ...model, isSelectable: false } : model) },
+    { ...codex, models: codex.models.filter(({ id }) => !id.includes("astra")) },
+  ];
+  const resolved = resolveTeamMember(advisor, ordinaryHost);
+  assert.equal(resolved.status, "auto-matched");
+  assert.equal(resolved.fallbackReason, null);
+  assert.deepEqual(resolved.resolvedPool, [
+    { provider: "antigravity", model: "gemini-4-neon", thinkingOptionId: "xhigh", modeId: "", features: {} },
+  ]);
 });
 
 test("the advisor skips providers with only excluded models and uses an eligible fallback", () => {
@@ -169,6 +237,10 @@ test("the advisor skips providers with only excluded models and uses an eligible
   assert.deepEqual(resolveRoleFromCatalog("advisor", [...unusable, other]), {
     provider: "opencode", model: "foo-model", thinkingOptionId: "medium", modeId: "", features: {},
   });
+  for (const member of createDefaultPresets()[0].members.filter(({ roleId }) => roleId !== "advisor")) {
+    assert.deepEqual(resolveTeamMember(member, [premiumCodex]).resolvedPool, []);
+    assert.equal(resolveTeamMember(member, [premiumCodex, claude]).member.provider, "claude");
+  }
 });
 
 test("native Codex without Magpie gets its real default model and no unsupported service tier", () => {
@@ -229,27 +301,22 @@ test("auto members discard a saved permission mode across all outcomes", () => {
   }
 });
 
-test("an explicit mode survives when the provider stays the same and supports it", () => {
+test("an explicit mode survives on its available model when the provider supports it", () => {
   const member = { ...createDefaultPresets()[0].members[0], provider: "codex", model: "auto/gpt-6.2-sol", modeId: "full-access" };
   const explicit = resolveTeamMember(member, [codex]);
   assert.equal(explicit.status, "explicit");
-  assert.strictEqual(explicit.member, member);
+  assert.deepEqual(explicit.member, member);
+  assert.strictEqual(explicit.configured, member);
 
   const missingModel = { ...member, model: "retired-model" };
-  for (const [modes, configuredMode, expectedMode] of [
-    [codex.modes, "full-access", "full-access"],
-    [[], "full-access", "full-access"],
-    [codex.modes, "", ""],
-    [codex.modes, "bypassPermissions", ""],
-  ] as const) {
-    const fallback = resolveTeamMember({ ...missingModel, modeId: configuredMode }, [{ ...codex, modes: [...modes] }]);
-    assert.equal(fallback.status, "fallback-host");
-    assert.equal(fallback.member.model, member.model);
-    assert.equal(fallback.member.modeId, expectedMode);
-  }
+  const fallback = resolveTeamMember(missingModel, [codex]);
+  assert.equal(fallback.status, "fallback-host");
+  assert.equal(fallback.member.model, member.model);
+  assert.equal(fallback.member.modeId, "");
+  assert.equal(resolveTeamMember(member, [{ ...codex, modes: [] }]).member.modeId, "");
 });
 
-test("fallback discards permission modes across providers and keeps a canonical caller match", () => {
+test("host and caller fallbacks discard permission modes", () => {
   const member = { ...createDefaultPresets()[0].members[0], provider: "claude", model: "claude-sonnet", modeId: "bypassPermissions" };
   const hostFallback = resolveTeamMember(member, [{ ...codex, modes: claude.modes }]);
   assert.equal(hostFallback.status, "fallback-host");
@@ -263,5 +330,71 @@ test("fallback discards permission modes across providers and keeps a canonical 
   assert.equal(callerFallback.member.modeId, "");
   const sameCaller = resolveTeamMember(member, unavailable, " Claude ");
   assert.equal(sameCaller.status, "fallback-caller");
-  assert.equal(sameCaller.member.modeId, member.modeId);
+  assert.equal(sameCaller.member.modeId, "");
+  assert.deepEqual(sameCaller.resolvedPool, []);
+});
+
+test("manual pools preserve order, validate model-specific settings and promote a ready candidate", () => {
+  const backend = createDefaultPresets()[0].members[0];
+  const member = TeamMemberSchema.parse({
+    ...backend, provider: "CODEX", model: "gpt-5.4", modeId: "auto",
+    thinkingOptionId: "unsupported", features: { service_tier: "unsupported" },
+    additionalModels: [
+      { provider: "claude", model: "claude-sonnet", modeId: "plan", thinkingOptionId: "medium", features: { trace: true } },
+      { provider: "codex", model: "auto/gpt-6.2-sol", modeId: "bypassPermissions", thinkingOptionId: "xhigh", features: { service_tier: "unsupported", trace: false } },
+      { provider: "other-host", model: "custom", modeId: "custom-mode" },
+    ],
+  });
+  const [primary, claudeSpec, sol] = getMemberModelSpecs(member);
+  const offline = resolveTeamMember(member, []);
+  assert.deepEqual(offline.resolvedPool, getMemberModelSpecs(member));
+  const explicit = resolveTeamMember(member, [claude, codex]);
+  assert.equal(explicit.status, "explicit");
+  assert.equal(explicit.fallbackReason, null);
+  const expected = [
+    { ...primary, provider: "codex", thinkingOptionId: "" },
+    claudeSpec,
+    { ...sol, modeId: "", features: { trace: false } },
+  ];
+  assert.deepEqual(explicit.resolvedPool, expected);
+  assert.deepEqual(getMemberModelSpecs(explicit.member), expected);
+  const noPrimary = { ...codex, models: codex.models.map((model) => ({ ...model, isSelectable: model.id !== primary.model })) };
+  const promoted = resolveTeamMember(member, [noPrimary, claude]);
+  assert.equal(promoted.status, "explicit");
+  assert.equal(promoted.fallbackReason, null);
+  assert.deepEqual(getMemberModelSpecs(promoted.member), expected.slice(1));
+  assert.equal(member.additionalModels.length, 3);
+  assert.equal(member.modeId, "auto");
+});
+
+test("sync chooses the exact candidate, then the first candidate on the existing provider, then the primary", () => {
+  const [preset] = createDefaultPresets();
+  const provider = "codex";
+  const features = { service_tier: "default" };
+  const target = resolveTeamMember(TeamMemberSchema.parse({
+    ...preset.members[2], provider: "antigravity", model: "gemini-4-carbon", modeId: "plan", thinkingOptionId: "high",
+    additionalModels: [
+      { provider, model: "auto/gpt-6.2-sol", modeId: "auto", thinkingOptionId: "xhigh", features },
+      { provider, model: "gpt-5.4", modeId: "plan", thinkingOptionId: "high", features },
+    ],
+  }), [codex, antigravity]);
+  const secondary = { agentId: "advisor", roleId: "advisor", provider: "CODEX", model: "gpt-5.4", thinkingOptionId: "high", options: features };
+  const plan = (overrides: Partial<typeof secondary> = {}) => evaluateSubagentSync({ ...secondary, ...overrides }, target, preset.id);
+  assert.equal(plan().syncStatus, "in-sync");
+  assert.equal(plan().targetProviderModel, "codex/gpt-5.4");
+  assert.deepEqual(plan({ thinkingOptionId: "low", options: { service_tier: "priority" } }).updateAgentParams, {
+    agentId: "advisor", settings: { thinkingOptionId: "high", features },
+  });
+  assert.deepEqual(plan({ model: "unknown" }).updateAgentParams, {
+    agentId: "advisor", settings: { model: "auto/gpt-6.2-sol", thinkingOptionId: "xhigh" },
+  });
+  assert.deepEqual(evaluateSubagentSync({
+    ...secondary, model: "unknown", thinkingOptionId: null, effectiveThinkingOptionId: "xhigh",
+  }, target, preset.id).updateAgentParams, {
+    agentId: "advisor", settings: { model: "auto/gpt-6.2-sol", thinkingOptionId: "xhigh" },
+  });
+  const replacement = plan({ provider: "claude" });
+  assert.equal(replacement.syncStatus, "replace-provider");
+  assert.equal(replacement.createAgentParams?.provider, "antigravity/gemini-4-carbon");
+  assert.deepEqual(replacement.createAgentParams?.settings, { thinkingOptionId: "high" });
 });

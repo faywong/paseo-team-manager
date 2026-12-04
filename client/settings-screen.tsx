@@ -36,6 +36,7 @@ import { buildCommanderPrompt } from "../shared/prompt-builder.ts";
 import {
   AUTO_PROVIDER,
   formatProviderModel,
+  getMemberModelSpecs,
   teamSettings,
   type TeamMember,
   type TeamPreset,
@@ -43,9 +44,14 @@ import {
 } from "../shared/settings.ts";
 import { MemberEditorModal } from "./member-editor-modal.tsx";
 import { messages } from "./messages.ts";
+import {
+  getPoolBadgePalette,
+  ModelPoolPillsList,
+} from "./model-spec-pills.tsx";
 import { syncSettingsSnapshot } from "./settings-store.ts";
 import {
   addExcludedDirectory,
+  applyPresetTextFieldPatches,
   applyResolvedFallbackToMember,
   createNewPreset,
   deleteMember,
@@ -53,6 +59,7 @@ import {
   duplicatePreset,
   formatMemberSummary,
   hasExcludedDirectory,
+  inspectManualPoolAvailability,
   lockPresetMembersToHost,
   normalizeExcludedDirectories,
   removeExcludedDirectory,
@@ -60,6 +67,8 @@ import {
   toggleMemberEnabled,
   updatePreset,
   upsertMember,
+  type PresetTextFieldKey,
+  type PresetTextFieldPatch,
 } from "./team-state.ts";
 
 type TeamSchema = typeof teamSettings.schema;
@@ -71,17 +80,23 @@ type NullableCatalog = ProviderCatalogOutput | null;
 type NullableMember = TeamMember | null;
 type SetTimeoutFn = typeof setTimeout;
 type TimerHandle = ReturnType<SetTimeoutFn> | null;
-type SaveResolver = (ok: Bool) => void;
+type VoidResult = void;
+type SaveResolver = (ok: Bool) => VoidResult;
 type AsyncBool = Promise<Bool>;
+type AsyncVoid = Promise<VoidResult>;
+type SettingsUpdater = (latest: TeamSettingsValues) => TeamSettingsValues;
+type ConfirmActionKind = "reset-defaults" | "delete-preset" | "set-all-auto";
 
 interface QueuedSave {
-  readonly values: TeamSettingsValues;
+  readonly updaters: SettingsUpdater[];
   readonly resolvers: SaveResolver[];
 }
 
 const EMPTY_PROVIDERS: readonly ProviderCatalogEntry[] = [];
 const EMPTY_MEMBERS: readonly TeamMember[] = [];
 const TEXT_AUTOSAVE_DEBOUNCE_MS = 500;
+const PREVIEW_RPC_DEBOUNCE_MS = 300;
+const CONFIRM_ACTION_TIMEOUT_MS = 3000;
 const REVISION_WAIT_FALLBACK_MS = 250;
 
 function cloneSettingsValues(values: TeamSettingsValues): TeamSettingsValues {
@@ -93,6 +108,10 @@ function cloneSettingsValues(values: TeamSettingsValues): TeamSettingsValues {
       members: preset.members.map((member) => ({
         ...member,
         features: { ...member.features },
+        additionalModels: (member.additionalModels ?? []).map((spec) => ({
+          ...spec,
+          features: { ...spec.features },
+        })),
       })),
     })),
     workspaceOverrides: { ...values.workspaceOverrides },
@@ -173,11 +192,16 @@ function ReadyTeamSettingsContent({
 
   const [autoSaving, setAutoSaving] = useState<Bool>(false);
   const [localSaveError, setLocalSaveError] = useState<NullableStr>(null);
+  const [armedConfirm, setArmedConfirm] = useState<ConfirmActionKind | null>(
+    null,
+  );
 
   const inFlightRef = useRef<Bool>(false);
   const awaitingRevisionFromRef = useRef<NullableStr>(null);
   const pendingSaveRef = useRef<QueuedSave | null>(null);
+  const dirtyTextEditsRef = useRef<Map<Str, PresetTextFieldPatch>>(new Map());
   const debounceTimerRef = useRef<TimerHandle>(null);
+  const confirmTimerRef = useRef<TimerHandle>(null);
   const revisionFallbackTimerRef = useRef<TimerHandle>(null);
   const lastSyncedRevisionRef = useRef<Str>(settings.revision);
   const mountedRef = useRef<Bool>(true);
@@ -189,6 +213,37 @@ function ReadyTeamSettingsContent({
     }
   }, []);
 
+  const clearConfirmTimer = useCallback(() => {
+    if (confirmTimerRef.current !== null) {
+      clearTimeout(confirmTimerRef.current);
+      confirmTimerRef.current = null;
+    }
+  }, []);
+
+  const clearArmedConfirm = useCallback(() => {
+    clearConfirmTimer();
+    setArmedConfirm(null);
+  }, [clearConfirmTimer]);
+
+  const armOrRunConfirm = useCallback(
+    (kind: ConfirmActionKind, action: () => AsyncVoid) => {
+      if (armedConfirm !== kind) {
+        clearConfirmTimer();
+        setArmedConfirm(kind);
+        confirmTimerRef.current = setTimeout(() => {
+          confirmTimerRef.current = null;
+          if (mountedRef.current) {
+            setArmedConfirm(null);
+          }
+        }, CONFIRM_ACTION_TIMEOUT_MS);
+        return;
+      }
+      clearArmedConfirm();
+      void action();
+    },
+    [armedConfirm, clearConfirmTimer, clearArmedConfirm],
+  );
+
   const clearRevisionFallbackTimer = useCallback(() => {
     if (revisionFallbackTimerRef.current !== null) {
       clearTimeout(revisionFallbackTimerRef.current);
@@ -198,6 +253,25 @@ function ReadyTeamSettingsContent({
 
   const peekPendingSave = useCallback(
     (): QueuedSave | null => pendingSaveRef.current,
+    [],
+  );
+
+  const buildOverlayValues = useCallback(
+    (serverValues: TeamSettingsValues): TeamSettingsValues => {
+      let merged = cloneSettingsValues(serverValues);
+      const queued = pendingSaveRef.current;
+      if (queued) {
+        for (const updater of queued.updaters) {
+          merged = updater(merged);
+        }
+      }
+      if (dirtyTextEditsRef.current.size > 0) {
+        merged = applyPresetTextFieldPatches(merged, [
+          ...dirtyTextEditsRef.current.values(),
+        ]);
+      }
+      return merged;
+    },
     [],
   );
 
@@ -212,8 +286,13 @@ function ReadyTeamSettingsContent({
     }
     pendingSaveRef.current = null;
 
+    let candidate = cloneSettingsValues(settingsRef.current.values);
+    for (const updater of nextQueued.updaters) {
+      candidate = updater(candidate);
+    }
+
     const prepared = prepareSettingsForSave(
-      nextQueued.values,
+      candidate,
       catalogHomeDirRef.current,
     );
     if (!prepared) {
@@ -270,12 +349,12 @@ function ReadyTeamSettingsContent({
   }, [clearRevisionFallbackTimer, peekPendingSave, toast, t]);
 
   const enqueueSave = useCallback(
-    (values: TeamSettingsValues): AsyncBool =>
+    (updater: SettingsUpdater): AsyncBool =>
       new Promise<Bool>((resolve) => {
-        const existingResolvers = pendingSaveRef.current?.resolvers ?? [];
+        const existing = pendingSaveRef.current;
         pendingSaveRef.current = {
-          values,
-          resolvers: [...existingResolvers, resolve],
+          updaters: existing ? [...existing.updaters, updater] : [updater],
+          resolvers: existing ? [...existing.resolvers, resolve] : [resolve],
         };
         if (mountedRef.current) setAutoSaving(true);
         void flushQueue();
@@ -283,18 +362,33 @@ function ReadyTeamSettingsContent({
     [flushQueue],
   );
 
+  const flushDirtyTextEdits = useCallback(() => {
+    if (dirtyTextEditsRef.current.size === 0) return;
+    if (localValuesRef.current.presets.some((item) => item.name.trim() === "")) {
+      return;
+    }
+    const patches = [...dirtyTextEditsRef.current.values()];
+    dirtyTextEditsRef.current.clear();
+    void enqueueSave((latest) => applyPresetTextFieldPatches(latest, patches));
+  }, [enqueueSave]);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      clearConfirmTimer();
       clearRevisionFallbackTimer();
       if (debounceTimerRef.current !== null) {
         clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = null;
-        void enqueueSave(localValuesRef.current);
+        flushDirtyTextEdits();
       }
     };
-  }, [clearRevisionFallbackTimer, enqueueSave]);
+  }, [clearConfirmTimer, clearRevisionFallbackTimer, flushDirtyTextEdits]);
+
+  useEffect(() => {
+    clearArmedConfirm();
+  }, [selectedPresetId, clearArmedConfirm]);
 
   useEffect(() => {
     if (settings.revision === lastSyncedRevisionRef.current) return;
@@ -305,16 +399,11 @@ function ReadyTeamSettingsContent({
       clearRevisionFallbackTimer();
       if (pendingSaveRef.current !== null) {
         void flushQueue();
-        return;
       }
     }
 
-    if (
-      !inFlightRef.current &&
-      pendingSaveRef.current === null &&
-      debounceTimerRef.current === null
-    ) {
-      const synced = cloneSettingsValues(settings.values);
+    if (!inFlightRef.current) {
+      const synced = buildOverlayValues(settings.values);
       localValuesRef.current = synced;
       setLocalValues(synced);
       setSelectedPresetId((current) =>
@@ -323,7 +412,13 @@ function ReadyTeamSettingsContent({
           : synced.defaultPresetId || synced.presets[0]?.id || "",
       );
     }
-  }, [settings.revision, settings.values, clearRevisionFallbackTimer, flushQueue]);
+  }, [
+    settings.revision,
+    settings.values,
+    buildOverlayValues,
+    clearRevisionFallbackTimer,
+    flushQueue,
+  ]);
 
   const activePreset = useMemo(
     () =>
@@ -349,7 +444,7 @@ function ReadyTeamSettingsContent({
 
   const commitImmediate = useCallback(
     async (
-      updater: (current: TeamSettingsValues) => TeamSettingsValues,
+      updater: SettingsUpdater,
     ): AsyncBool => {
       clearDebounceTimer();
       const next = updater(localValuesRef.current);
@@ -359,14 +454,23 @@ function ReadyTeamSettingsContent({
         toast.error(t("settings.presets.nameEmptyError"));
         return false;
       }
-      return enqueueSave(next);
+      const pendingPatches = [...dirtyTextEditsRef.current.values()];
+      dirtyTextEditsRef.current.clear();
+      const combinedUpdater: SettingsUpdater =
+        pendingPatches.length > 0
+          ? (latest) =>
+              updater(applyPresetTextFieldPatches(latest, pendingPatches))
+          : updater;
+      return enqueueSave(combinedUpdater);
     },
     [clearDebounceTimer, enqueueSave, toast, t],
   );
 
-  const updateTextField = useCallback(
-    (updater: (current: TeamSettingsValues) => TeamSettingsValues) => {
-      const next = updater(localValuesRef.current);
+  const updatePresetTextField = useCallback(
+    (presetId: Str, field: PresetTextFieldKey, value: Str) => {
+      const patch: PresetTextFieldPatch = { presetId, field, value };
+      dirtyTextEditsRef.current.set(`${presetId}:${field}`, patch);
+      const next = applyPresetTextFieldPatches(localValuesRef.current, [patch]);
       localValuesRef.current = next;
       setLocalValues(next);
       clearDebounceTimer();
@@ -375,21 +479,22 @@ function ReadyTeamSettingsContent({
       }
       debounceTimerRef.current = setTimeout(() => {
         debounceTimerRef.current = null;
-        void enqueueSave(localValuesRef.current);
+        flushDirtyTextEdits();
       }, TEXT_AUTOSAVE_DEBOUNCE_MS);
     },
-    [clearDebounceTimer, enqueueSave],
+    [clearDebounceTimer, flushDirtyTextEdits],
   );
 
   const flushTextOnBlur = useCallback(() => {
-    if (debounceTimerRef.current === null) return;
-    clearDebounceTimer();
-    const current = localValuesRef.current;
-    if (current.presets.some((item) => item.name.trim() === "")) {
+    if (
+      debounceTimerRef.current === null &&
+      dirtyTextEditsRef.current.size === 0
+    ) {
       return;
     }
-    void enqueueSave(current);
-  }, [clearDebounceTimer, enqueueSave]);
+    clearDebounceTimer();
+    flushDirtyTextEdits();
+  }, [clearDebounceTimer, flushDirtyTextEdits]);
 
   const loadCatalog = useCallback(
     async (refresh = false) => {
@@ -449,7 +554,8 @@ function ReadyTeamSettingsContent({
             member.model !== "" ||
             member.thinkingOptionId !== "" ||
             member.modeId !== "" ||
-            Object.keys(member.features).length > 0,
+            Object.keys(member.features).length > 0 ||
+            (member.additionalModels?.length ?? 0) > 0,
         ),
       ),
     [activePreset],
@@ -457,40 +563,52 @@ function ReadyTeamSettingsContent({
 
   const localFallbackPreview = useMemo(
     () =>
-      activePreset
+      previewExpanded && activePreset
         ? buildCommanderPrompt({
             preset: activePreset,
             resolvedMembers: resolvedPresetResult?.resolved,
           })
         : "",
-    [activePreset, resolvedPresetResult],
+    [previewExpanded, activePreset, resolvedPresetResult],
   );
 
   useEffect(() => {
-    if (!previewExpanded || !activePreset) return;
+    if (!previewExpanded || !activePreset) {
+      previewReqRef.current += 1;
+      setPreviewLoading(false);
+      return;
+    }
     const reqId = previewReqRef.current + 1;
     previewReqRef.current = reqId;
     setPreviewLoading(true);
 
-    void fetchPromptPreview({ preset: activePreset })
-      .then((result) => {
-        if (previewReqRef.current !== reqId) return;
-        setPreviewText(result.commanderPrompt);
-      })
-      .catch(() => {
-        if (previewReqRef.current !== reqId) return;
-        setPreviewText(null);
-      })
-      .finally(() => {
-        if (previewReqRef.current === reqId) {
-          setPreviewLoading(false);
-        }
-      });
+    const timer = setTimeout(() => {
+      void fetchPromptPreview({ preset: activePreset })
+        .then((result) => {
+          if (previewReqRef.current !== reqId) return;
+          setPreviewText(result.commanderPrompt);
+        })
+        .catch(() => {
+          if (previewReqRef.current !== reqId) return;
+          setPreviewText(null);
+        })
+        .finally(() => {
+          if (previewReqRef.current === reqId) {
+            setPreviewLoading(false);
+          }
+        });
+    }, PREVIEW_RPC_DEBOUNCE_MS);
+
+    return () => {
+      clearTimeout(timer);
+    };
   }, [previewExpanded, activePreset, fetchPromptPreview]);
 
   const handleResetDefaults = useCallback(async () => {
     clearDebounceTimer();
     clearRevisionFallbackTimer();
+    clearArmedConfirm();
+    dirtyTextEditsRef.current.clear();
     awaitingRevisionFromRef.current = null;
     if (pendingSaveRef.current) {
       const dropped = pendingSaveRef.current;
@@ -504,7 +622,14 @@ function ReadyTeamSettingsContent({
     } else if (settings.saveError) {
       toast.error(t("settings.saveFailedToast", { error: settings.saveError }));
     }
-  }, [clearDebounceTimer, clearRevisionFallbackTimer, settings, toast, t]);
+  }, [
+    clearDebounceTimer,
+    clearRevisionFallbackTimer,
+    clearArmedConfirm,
+    settings,
+    toast,
+    t,
+  ]);
 
   const handleAddExcludedDir = useCallback(
     async (rawPath: Str) => {
@@ -557,12 +682,17 @@ function ReadyTeamSettingsContent({
   );
 
   const handleCreatePreset = useCallback(async () => {
-    const { presets, created } = createNewPreset(
-      localValuesRef.current.presets,
-      t("settings.presets.newPresetBaseName"),
-    );
-    const ok = await commitImmediate((current) => ({ ...current, presets }));
-    if (ok) {
+    let createdPreset: TeamPreset | null = null;
+    const ok = await commitImmediate((current) => {
+      const { presets, created } = createNewPreset(
+        current.presets,
+        t("settings.presets.newPresetBaseName"),
+      );
+      createdPreset = created;
+      return { ...current, presets };
+    });
+    if (ok && createdPreset !== null) {
+      const created: TeamPreset = createdPreset;
       setSelectedPresetId(created.id);
       toast.show(t("settings.presets.createdToast", { name: created.name }), {
         variant: "success",
@@ -572,20 +702,26 @@ function ReadyTeamSettingsContent({
 
   const handleDuplicatePreset = useCallback(async () => {
     if (!activePreset) return;
-    const duplicated = duplicatePreset(
-      localValuesRef.current.presets,
-      activePreset.id,
-      t("settings.presets.duplicateSuffix"),
-    );
-    if (!duplicated) return;
-    const ok = await commitImmediate((current) => ({
-      ...current,
-      presets: duplicated.presets,
-    }));
-    if (ok) {
-      setSelectedPresetId(duplicated.created.id);
+    let duplicatedPreset: TeamPreset | null = null;
+    const sourceId = activePreset.id;
+    const ok = await commitImmediate((current) => {
+      const duplicated = duplicatePreset(
+        current.presets,
+        sourceId,
+        t("settings.presets.duplicateSuffix"),
+      );
+      if (!duplicated) return current;
+      duplicatedPreset = duplicated.created;
+      return {
+        ...current,
+        presets: duplicated.presets,
+      };
+    });
+    if (ok && duplicatedPreset !== null) {
+      const created: TeamPreset = duplicatedPreset;
+      setSelectedPresetId(created.id);
       toast.show(
-        t("settings.presets.duplicatedToast", { name: duplicated.created.name }),
+        t("settings.presets.duplicatedToast", { name: created.name }),
         { variant: "success" },
       );
     }
@@ -599,11 +735,16 @@ function ReadyTeamSettingsContent({
       });
       return;
     }
+    const deletedId = activePreset.id;
     const deletedName = activePreset.name;
-    const nextSettings = deletePreset(localValuesRef.current, activePreset.id);
-    const ok = await commitImmediate(() => nextSettings);
+    let nextDefaultId = localValuesRef.current.defaultPresetId;
+    const ok = await commitImmediate((current) => {
+      const next = deletePreset(current, deletedId);
+      nextDefaultId = next.defaultPresetId;
+      return next;
+    });
     if (ok) {
-      setSelectedPresetId(nextSettings.defaultPresetId);
+      setSelectedPresetId(nextDefaultId);
       toast.show(t("settings.presets.deletedToast", { name: deletedName }), {
         variant: "success",
       });
@@ -707,19 +848,22 @@ function ReadyTeamSettingsContent({
 
   const handleLockHostDefaults = useCallback(async () => {
     if (!activePreset || !catalog) return;
-    const { preset: lockedPreset, lockedCount } = lockPresetMembersToHost(
-      activePreset,
-      catalog.providers,
-    );
-    if (lockedCount === 0) return;
+    const targetPresetId = activePreset.id;
+    let totalLocked = 0;
     const ok = await commitImmediate((current) => ({
       ...current,
-      presets: current.presets.map((preset) =>
-        preset.id === activePreset.id ? lockedPreset : preset,
-      ),
+      presets: current.presets.map((preset) => {
+        if (preset.id !== targetPresetId) return preset;
+        const { preset: lockedPreset, lockedCount } = lockPresetMembersToHost(
+          preset,
+          catalog.providers,
+        );
+        totalLocked = lockedCount;
+        return lockedPreset;
+      }),
     }));
-    if (ok) {
-      toast.show(t("settings.members.lockedHostToast", { count: lockedCount }), {
+    if (ok && totalLocked > 0) {
+      toast.show(t("settings.members.lockedHostToast", { count: totalLocked }), {
         variant: "success",
       });
     }
@@ -771,6 +915,11 @@ function ReadyTeamSettingsContent({
         catalog?.homeDir,
       ),
     [localValues.excludedDirectories, catalog?.homeDir],
+  );
+
+  const poolBadgePalette = useMemo(
+    () => getPoolBadgePalette(theme.colors.surface0, theme.colors.foreground),
+    [theme.colors.surface0, theme.colors.foreground],
   );
 
   const styles = useMemo(
@@ -859,6 +1008,14 @@ function ReadyTeamSettingsContent({
         chipBtnDanger: {
           borderColor: theme.colors.statusDanger,
         },
+        chipBtnDangerArmed: {
+          backgroundColor: theme.colors.statusDanger,
+          borderColor: theme.colors.statusDanger,
+        },
+        chipBtnWarningArmed: {
+          backgroundColor: theme.colors.statusWarning,
+          borderColor: theme.colors.statusWarning,
+        },
         chipBtnDisabled: {
           opacity: 0.45,
         },
@@ -946,6 +1103,22 @@ function ReadyTeamSettingsContent({
         },
         accentBadgeText: {
           color: theme.colors.accent,
+          fontSize: 11.5,
+          fontWeight: "600",
+        },
+        poolBadge: {
+          backgroundColor: poolBadgePalette.bg,
+          borderColor: poolBadgePalette.border,
+          borderWidth: 1,
+          borderRadius: 999,
+          paddingHorizontal: 10,
+          paddingVertical: 4,
+          alignSelf: "center",
+          alignItems: "center",
+          justifyContent: "center",
+        },
+        poolBadgeText: {
+          color: poolBadgePalette.text,
           fontSize: 11.5,
           fontWeight: "600",
         },
@@ -1048,7 +1221,7 @@ function ReadyTeamSettingsContent({
           padding: layout.compact ? 10 : 12,
         },
       }),
-    [theme, layout.compact],
+    [theme, layout.compact, poolBadgePalette],
   );
 
   const displayedPreview = previewText ?? localFallbackPreview;
@@ -1276,20 +1449,42 @@ function ReadyTeamSettingsContent({
               <Pressable
                 accessibilityRole="button"
                 disabled={localValues.presets.length <= 1}
-                onPress={() => void handleDeletePreset()}
+                onPress={() => {
+                  if (localValuesRef.current.presets.length <= 1) {
+                    toast.show(t("settings.presets.cannotDeleteLastToast"), {
+                      variant: "warning",
+                    });
+                    return;
+                  }
+                  armOrRunConfirm("delete-preset", handleDeletePreset);
+                }}
                 style={[
                   styles.chipBtn,
-                  styles.chipBtnDanger,
+                  armedConfirm === "delete-preset"
+                    ? styles.chipBtnDangerArmed
+                    : styles.chipBtnDanger,
                   localValues.presets.length <= 1 ? styles.chipBtnDisabled : null,
                 ]}
               >
                 <Icon
                   name="Trash2"
                   size={13}
-                  color={theme.colors.statusDanger}
+                  color={
+                    armedConfirm === "delete-preset"
+                      ? theme.colors.accentForeground
+                      : theme.colors.statusDanger
+                  }
                 />
-                <Text style={styles.chipBtnTextDanger}>
-                  {t("settings.presets.deleteAction")}
+                <Text
+                  style={
+                    armedConfirm === "delete-preset"
+                      ? styles.chipBtnTextPrimary
+                      : styles.chipBtnTextDanger
+                  }
+                >
+                  {armedConfirm === "delete-preset"
+                    ? t("settings.presets.deleteConfirmAction")
+                    : t("settings.presets.deleteAction")}
                 </Text>
               </Pressable>
             </View>
@@ -1307,12 +1502,7 @@ function ReadyTeamSettingsContent({
                   placeholderTextColor={theme.colors.foregroundMuted}
                   style={[styles.textInput, styles.fullWidthInput]}
                   onChangeText={(name) =>
-                    updateTextField((current) => ({
-                      ...current,
-                      presets: updatePreset(current.presets, activePreset.id, {
-                        name,
-                      }),
-                    }))
+                    updatePresetTextField(activePreset.id, "name", name)
                   }
                   onBlur={flushTextOnBlur}
                 />
@@ -1335,12 +1525,11 @@ function ReadyTeamSettingsContent({
                   numberOfLines={3}
                   style={[styles.textInput, styles.descriptionInput]}
                   onChangeText={(description) =>
-                    updateTextField((current) => ({
-                      ...current,
-                      presets: updatePreset(current.presets, activePreset.id, {
-                        description,
-                      }),
-                    }))
+                    updatePresetTextField(
+                      activePreset.id,
+                      "description",
+                      description,
+                    )
                   }
                   onBlur={flushTextOnBlur}
                 />
@@ -1377,12 +1566,11 @@ function ReadyTeamSettingsContent({
                   numberOfLines={4}
                   style={[styles.textInput, styles.extraInstructionsInput]}
                   onChangeText={(commanderExtraInstructions) =>
-                    updateTextField((current) => ({
-                      ...current,
-                      presets: updatePreset(current.presets, activePreset.id, {
-                        commanderExtraInstructions,
-                      }),
-                    }))
+                    updatePresetTextField(
+                      activePreset.id,
+                      "commanderExtraInstructions",
+                      commanderExtraInstructions,
+                    )
                   }
                   onBlur={flushTextOnBlur}
                 />
@@ -1420,6 +1608,23 @@ function ReadyTeamSettingsContent({
               activePreset.members.map((member) => {
                 const resolved = resolvedByMemberId.get(member.id);
                 const isAuto = member.provider === AUTO_PROVIDER;
+                const configuredSpecs = isAuto ? [] : getMemberModelSpecs(member);
+                const effectivePoolSpecs = isAuto
+                  ? resolved?.status === "auto-matched"
+                    ? resolved.resolvedPool
+                    : []
+                  : configuredSpecs;
+                const poolCount = effectivePoolSpecs.length;
+                const poolAvailability = isAuto
+                  ? null
+                  : inspectManualPoolAvailability(
+                      configuredSpecs,
+                      resolved,
+                      !catalogLoading && (catalog?.providers.length ?? 0) > 0,
+                    );
+                const unavailableIndicesSet = poolAvailability
+                  ? new Set(poolAvailability.unavailableIndices)
+                  : undefined;
                 return (
                   <View key={member.id} style={styles.memberCard}>
                     <View style={styles.memberHeader}>
@@ -1449,6 +1654,15 @@ function ReadyTeamSettingsContent({
                           <View style={styles.accentBadge}>
                             <Text style={styles.accentBadgeText}>
                               {t("settings.members.autoBadge")}
+                            </Text>
+                          </View>
+                        ) : null}
+                        {poolCount >= 2 ? (
+                          <View style={styles.poolBadge}>
+                            <Text style={styles.poolBadgeText}>
+                              {t("settings.members.poolCountBadge", {
+                                count: poolCount,
+                              })}
                             </Text>
                           </View>
                         ) : null}
@@ -1525,15 +1739,18 @@ function ReadyTeamSettingsContent({
                     </View>
 
                     {isAuto ? (
-                      resolved?.status === "auto-matched" ? (
-                        <Text style={styles.memberSummary}>
-                          {t("settings.members.autoMatchedSummary", {
-                            summary: formatMemberSummary(
-                              resolved.member,
-                              locale,
-                            ),
-                          })}
-                        </Text>
+                      resolved?.status === "auto-matched" &&
+                      resolved.resolvedPool.length > 0 ? (
+                        <ModelPoolPillsList
+                          specs={resolved.resolvedPool}
+                          theme={theme}
+                          compact={layout.compact}
+                          locale={locale}
+                          primaryLabel={t("settings.members.primaryRankLabel")}
+                          candidateLabel={(index) =>
+                            t("settings.members.candidateRankLabel", { index })
+                          }
+                        />
                       ) : (
                         <Text style={styles.mutedText}>
                           {catalogLoading
@@ -1543,10 +1760,51 @@ function ReadyTeamSettingsContent({
                       )
                     ) : (
                       <>
-                        <Text style={styles.memberSummary}>
-                          {formatMemberSummary(member, locale)}
-                        </Text>
-                        {resolved?.status === "fallback-host" ? (
+                        <ModelPoolPillsList
+                          specs={configuredSpecs}
+                          theme={theme}
+                          compact={layout.compact}
+                          locale={locale}
+                          primaryLabel={t("settings.members.primaryRankLabel")}
+                          candidateLabel={(index) =>
+                            t("settings.members.candidateRankLabel", { index })
+                          }
+                          unavailableIndices={unavailableIndicesSet}
+                          unavailableLabel={t(
+                            "settings.members.poolSlotUnavailableBadge",
+                          )}
+                        />
+                        {poolAvailability && poolAvailability.activeSpec ? (
+                          <Text style={styles.warningText}>
+                            {poolAvailability.primaryPromoted
+                              ? t(
+                                  "settings.members.poolPrimaryPromotedWarning",
+                                  {
+                                    unavailable:
+                                      poolAvailability.unavailableLabels.join(
+                                        ", ",
+                                      ),
+                                    active: formatProviderModel(
+                                      poolAvailability.activeSpec.provider,
+                                      poolAvailability.activeSpec.model,
+                                    ),
+                                  },
+                                )
+                              : t(
+                                  "settings.members.poolCandidatesUnavailableWarning",
+                                  {
+                                    unavailable:
+                                      poolAvailability.unavailableLabels.join(
+                                        ", ",
+                                      ),
+                                    active: formatProviderModel(
+                                      poolAvailability.activeSpec.provider,
+                                      poolAvailability.activeSpec.model,
+                                    ),
+                                  },
+                                )}
+                          </Text>
+                        ) : resolved?.status === "fallback-host" ? (
                           <Text style={styles.warningText}>
                             {t("settings.members.fallbackHostWarning", {
                               configured: formatProviderModel(
@@ -1618,19 +1876,34 @@ function ReadyTeamSettingsContent({
               <Pressable
                 accessibilityRole="button"
                 disabled={!hasNonAutoMembers}
-                onPress={() => void handleSetAllAuto()}
+                onPress={() => armOrRunConfirm("set-all-auto", handleSetAllAuto)}
                 style={[
                   styles.chipBtn,
+                  armedConfirm === "set-all-auto"
+                    ? styles.chipBtnWarningArmed
+                    : null,
                   !hasNonAutoMembers ? styles.chipBtnDisabled : null,
                 ]}
               >
                 <Icon
                   name="Sparkles"
                   size={13}
-                  color={theme.colors.foreground}
+                  color={
+                    armedConfirm === "set-all-auto"
+                      ? theme.colors.accentForeground
+                      : theme.colors.foreground
+                  }
                 />
-                <Text style={styles.chipBtnText}>
-                  {t("settings.members.setAllAutoAction")}
+                <Text
+                  style={
+                    armedConfirm === "set-all-auto"
+                      ? styles.chipBtnTextPrimary
+                      : styles.chipBtnText
+                  }
+                >
+                  {armedConfirm === "set-all-auto"
+                    ? t("settings.members.setAllAutoConfirmAction")
+                    : t("settings.members.setAllAutoAction")}
                 </Text>
               </Pressable>
             </View>
@@ -1716,9 +1989,15 @@ function ReadyTeamSettingsContent({
           <SettingsAction
             label={t("settings.resetLabel")}
             hint={t("settings.resetHint")}
-            actionLabel={t("settings.resetAction")}
+            actionLabel={
+              armedConfirm === "reset-defaults"
+                ? t("settings.resetConfirmAction")
+                : t("settings.resetAction")
+            }
             disabled={settings.saving || autoSaving}
-            onPress={() => void handleResetDefaults()}
+            onPress={() =>
+              armOrRunConfirm("reset-defaults", handleResetDefaults)
+            }
           />
         </SettingsCard>
 

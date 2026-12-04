@@ -15,7 +15,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import {
-  isHighCostModelId,
+  pickCatalogDefaultModel,
   resolveRoleFromCatalog,
   resolveTeamMember,
 } from "../shared/catalog-defaults.ts";
@@ -30,16 +30,22 @@ import {
   AUTO_PROVIDER,
   TeamMemberSchema,
   type FeatureValue,
+  type MemberModelSpec,
   type TeamMember,
 } from "../shared/settings.ts";
 import { messages } from "./messages.ts";
+import { ModelPoolPillsList } from "./model-spec-pills.tsx";
 import {
-  formatMemberSummary,
+  findNextCandidateSpec,
   generateUniqueId,
+  hasDuplicatePoolModel,
   isValidRoleId,
   localizeModeLabel,
   localizeProviderControl,
   localizeThinkingLabel,
+  MAX_MODEL_POOL_SIZE,
+  promotePoolSlotToPrimary,
+  removePoolSlot,
   slugifyIdentifier,
 } from "./team-state.ts";
 
@@ -61,6 +67,7 @@ interface MemberDraft {
   readonly thinkingOptionId: Str;
   readonly modeId: Str;
   readonly features: FeatureMap;
+  readonly additionalModels: MemberModelSpec[];
   readonly responsibilities: Str;
   readonly rolePrompt: Str;
 }
@@ -78,6 +85,25 @@ export interface MemberEditorModalProps {
 
 const EMPTY_OPTION_VALUE = "__default__";
 
+function cloneSpec(spec: MemberModelSpec): MemberModelSpec {
+  return {
+    provider: spec.provider,
+    model: spec.model,
+    thinkingOptionId: spec.thinkingOptionId,
+    modeId: spec.modeId,
+    features: { ...spec.features },
+  };
+}
+
+function formatShortModelLabel(modelId: Str): Str {
+  const trimmed = modelId.trim();
+  if (!trimmed) return "";
+  const slashIdx = trimmed.lastIndexOf("/");
+  return slashIdx >= 0 && slashIdx < trimmed.length - 1
+    ? trimmed.slice(slashIdx + 1)
+    : trimmed;
+}
+
 function isModelSelectable(model: ProviderCatalogModel): Bool {
   return (model as ProviderCatalogModel & { readonly isSelectable?: Bool }).isSelectable !== false;
 }
@@ -88,10 +114,10 @@ function getSelectableModels(entry: ProviderCatalogEntry | undefined): ProviderC
 }
 
 function pickDefaultModel(entry: ProviderCatalogEntry | undefined): ProviderCatalogModel | undefined {
-  const selectable = getSelectableModels(entry);
-  const affordable = selectable.filter((item) => !isHighCostModelId(item.id));
-  const pool = affordable.length > 0 ? affordable : selectable;
-  return pool.find((item) => item.isDefault) ?? pool[0];
+  return (
+    pickCatalogDefaultModel(entry, { excludeHighCost: true }) ??
+    pickCatalogDefaultModel(entry)
+  );
 }
 
 function pickDefaultThinking(
@@ -118,6 +144,36 @@ function pickDefaultFeatures(entry: ProviderCatalogEntry | undefined): FeatureMa
   return supportsDefaultServiceTier ? { service_tier: "default" } : {};
 }
 
+function getDraftSlots(draft: MemberDraft): MemberModelSpec[] {
+  return [
+    {
+      provider: draft.provider,
+      model: draft.model,
+      thinkingOptionId: draft.thinkingOptionId,
+      modeId: draft.modeId,
+      features: { ...draft.features },
+    },
+    ...draft.additionalModels.map(cloneSpec),
+  ];
+}
+
+function applySlotsToDraft(
+  draft: MemberDraft,
+  slots: readonly MemberModelSpec[],
+): MemberDraft {
+  const primary = slots[0];
+  if (!primary) return draft;
+  return {
+    ...draft,
+    provider: primary.provider,
+    model: primary.model,
+    thinkingOptionId: primary.thinkingOptionId,
+    modeId: primary.modeId,
+    features: { ...primary.features },
+    additionalModels: slots.slice(1).map(cloneSpec),
+  };
+}
+
 function buildInitialDraft(
   initialMember: TeamMember | null,
 ): MemberDraft {
@@ -132,6 +188,7 @@ function buildInitialDraft(
       thinkingOptionId: initialMember.thinkingOptionId,
       modeId: initialMember.modeId,
       features: { ...initialMember.features },
+      additionalModels: (initialMember.additionalModels ?? []).map(cloneSpec),
       responsibilities: initialMember.responsibilities,
       rolePrompt: initialMember.rolePrompt,
     };
@@ -147,6 +204,7 @@ function buildInitialDraft(
     thinkingOptionId: "",
     modeId: "",
     features: {},
+    additionalModels: [],
     responsibilities: "",
     rolePrompt: "",
   };
@@ -168,11 +226,13 @@ export function MemberEditorModal({
   const [draft, setDraft] = useState<MemberDraft>(() =>
     buildInitialDraft(initialMember),
   );
+  const [activeSlotIndex, setActiveSlotIndex] = useState(0);
   const [roleIdTouched, setRoleIdTouched] = useState<Bool>(Boolean(initialMember));
   const [nameError, setNameError] = useState<NullableStr>(null);
   const [roleIdError, setRoleIdError] = useState<NullableStr>(null);
   const [providerError, setProviderError] = useState<NullableStr>(null);
   const [modelError, setModelError] = useState<NullableStr>(null);
+  const [poolError, setPoolError] = useState<NullableStr>(null);
 
   const [controls, setControls] = useState<ControlList>([]);
   const [controlDefaults, setControlDefaults] = useState<FeatureDefaultMap>({});
@@ -181,26 +241,76 @@ export function MemberEditorModal({
   const [submitting, setSubmitting] = useState<Bool>(false);
   const [modelPickerOpen, setModelPickerOpen] = useState<Bool>(false);
   const controlsRequestRef = useRef(0);
+  const lastControlsScopeRef = useRef("");
   const wasOpenRef = useRef(false);
+
+  const resetControlsState = useCallback(() => {
+    controlsRequestRef.current += 1;
+    lastControlsScopeRef.current = "";
+    setControls([]);
+    setControlDefaults({});
+    setControlsError(null);
+  }, []);
 
   useEffect(() => {
     const justOpened = open && !wasOpenRef.current;
     wasOpenRef.current = open;
     if (!justOpened) return;
     setDraft(buildInitialDraft(initialMember));
+    setActiveSlotIndex(0);
     setRoleIdTouched(Boolean(initialMember));
     setNameError(null);
     setRoleIdError(null);
     setProviderError(null);
     setModelError(null);
-    setControls([]);
-    setControlDefaults({});
-    setControlsError(null);
+    setPoolError(null);
+    resetControlsState();
     setSubmitting(false);
     setModelPickerOpen(false);
-  }, [open, initialMember]);
+  }, [open, initialMember, resetControlsState]);
 
   const isAutoProvider = draft.provider === AUTO_PROVIDER;
+
+  const allSlots = useMemo(() => getDraftSlots(draft), [draft]);
+  const safeActiveIndex = isAutoProvider
+    ? 0
+    : Math.min(activeSlotIndex, Math.max(0, allSlots.length - 1));
+  const activeSlot = allSlots[safeActiveIndex] ?? allSlots[0];
+  const isMultiModelPool = !isAutoProvider && allSlots.length >= 2;
+  const canAddCandidate = !isAutoProvider && allSlots.length < MAX_MODEL_POOL_SIZE;
+
+  const updateActiveSlot = useCallback(
+    (updater: (slot: MemberModelSpec, current: MemberDraft) => MemberModelSpec) => {
+      setDraft((current) => {
+        if (current.provider === AUTO_PROVIDER) {
+          const updatedPrimary = updater(
+            {
+              provider: current.provider,
+              model: current.model,
+              thinkingOptionId: current.thinkingOptionId,
+              modeId: current.modeId,
+              features: { ...current.features },
+            },
+            current,
+          );
+          return {
+            ...current,
+            provider: updatedPrimary.provider,
+            model: updatedPrimary.model,
+            thinkingOptionId: updatedPrimary.thinkingOptionId,
+            modeId: updatedPrimary.modeId,
+            features: { ...updatedPrimary.features },
+          };
+        }
+        const slots = getDraftSlots(current);
+        const idx = Math.min(activeSlotIndex, Math.max(0, slots.length - 1));
+        const nextSlot = updater(slots[idx], current);
+        const nextSlots = slots.map((item, i) => (i === idx ? nextSlot : item));
+        return applySlotsToDraft(current, nextSlots);
+      });
+    },
+    [activeSlotIndex],
+  );
 
   const autoResolvedPreview = useMemo(() => {
     if (!isAutoProvider) return null;
@@ -214,6 +324,7 @@ export function MemberEditorModal({
       thinkingOptionId: draft.thinkingOptionId.trim(),
       modeId: "",
       features: {},
+      additionalModels: [],
       responsibilities: "",
       rolePrompt: "",
     };
@@ -232,13 +343,13 @@ export function MemberEditorModal({
     ? (autoResolvedPreview?.status === "auto-matched"
         ? autoResolvedPreview.member.provider
         : "")
-    : draft.provider;
+    : activeSlot.provider;
 
   const effectiveModelId = isAutoProvider
     ? (autoResolvedPreview?.status === "auto-matched"
         ? autoResolvedPreview.member.model
         : "")
-    : draft.model;
+    : activeSlot.model;
 
   const selectedProviderEntry = useMemo(
     () => providers.find((item) => item.provider === effectiveProviderId),
@@ -256,12 +367,19 @@ export function MemberEditorModal({
   );
 
   useEffect(() => {
-    if (!open || isAutoProvider || !draft.provider.trim()) {
+    if (!open || isAutoProvider || !activeSlot.provider.trim()) {
+      lastControlsScopeRef.current = "";
       setControls([]);
       setControlDefaults({});
       setControlsLoading(false);
       setControlsError(null);
       return;
+    }
+    const scopeKey = `${safeActiveIndex}:${activeSlot.provider.trim().toLowerCase()}`;
+    if (lastControlsScopeRef.current !== scopeKey) {
+      lastControlsScopeRef.current = scopeKey;
+      setControls([]);
+      setControlDefaults({});
     }
     const reqId = controlsRequestRef.current + 1;
     controlsRequestRef.current = reqId;
@@ -269,9 +387,9 @@ export function MemberEditorModal({
     setControlsError(null);
 
     void fetchProviderControls({
-      provider: draft.provider,
-      model: draft.model.trim() || undefined,
-      modeId: draft.modeId.trim() || undefined,
+      provider: activeSlot.provider,
+      model: activeSlot.model.trim() || undefined,
+      modeId: activeSlot.modeId.trim() || undefined,
     })
       .then((result) => {
         if (controlsRequestRef.current !== reqId) return;
@@ -293,50 +411,52 @@ export function MemberEditorModal({
   }, [
     open,
     isAutoProvider,
-    draft.provider,
-    draft.model,
-    draft.modeId,
+    safeActiveIndex,
+    activeSlot.provider,
+    activeSlot.model,
+    activeSlot.modeId,
     fetchProviderControls,
     selectedProviderEntry,
   ]);
 
   const providerOptions = useMemo(() => {
-    const list = [
-      { value: AUTO_PROVIDER, label: t("memberModal.providerAuto") },
-      ...providers.map((entry) => ({
-        value: entry.provider,
-        label:
-          entry.enabled && entry.status === "ready"
-            ? entry.label
-            : t("memberModal.providerUnavailable", { label: entry.label }),
-      })),
-    ];
+    const concrete = providers.map((entry) => ({
+      value: entry.provider,
+      label:
+        entry.enabled && entry.status === "ready"
+          ? entry.label
+          : t("memberModal.providerUnavailable", { label: entry.label }),
+    }));
+    const list =
+      safeActiveIndex === 0
+        ? [{ value: AUTO_PROVIDER, label: t("memberModal.providerAuto") }, ...concrete]
+        : [...concrete];
     if (
-      draft.provider &&
-      draft.provider !== AUTO_PROVIDER &&
-      !list.some((item) => item.value === draft.provider)
+      activeSlot.provider &&
+      activeSlot.provider !== AUTO_PROVIDER &&
+      !list.some((item) => item.value === activeSlot.provider)
     ) {
       list.push({
-        value: draft.provider,
-        label: t("memberModal.providerUnavailable", { label: draft.provider }),
+        value: activeSlot.provider,
+        label: t("memberModal.providerUnavailable", { label: activeSlot.provider }),
       });
     }
     return list;
-  }, [providers, draft.provider, t]);
+  }, [providers, safeActiveIndex, activeSlot.provider, t]);
 
   const modelOptions = useMemo(() => {
     const list = selectableModels.map((item) => ({
       value: item.id,
       label: item.label || item.id,
     }));
-    if (draft.model && !list.some((item) => item.value === draft.model)) {
+    if (activeSlot.model && !list.some((item) => item.value === activeSlot.model)) {
       list.unshift({
-        value: draft.model,
-        label: t("memberModal.modelUnavailable", { label: draft.model }),
+        value: activeSlot.model,
+        label: t("memberModal.modelUnavailable", { label: activeSlot.model }),
       });
     }
     return list;
-  }, [selectableModels, draft.model, t]);
+  }, [selectableModels, activeSlot.model, t]);
 
   const selectedModelLabel = useMemo(() => {
     const match = modelOptions.find((item) => item.value === draft.model);
@@ -353,20 +473,20 @@ export function MemberEditorModal({
     }));
     const list = [...base, ...fromModel];
     if (
-      draft.thinkingOptionId &&
-      !list.some((item) => item.value === draft.thinkingOptionId)
+      activeSlot.thinkingOptionId &&
+      !list.some((item) => item.value === activeSlot.thinkingOptionId)
     ) {
       list.push({
-        value: draft.thinkingOptionId,
+        value: activeSlot.thinkingOptionId,
         label: localizeThinkingLabel(
-          draft.thinkingOptionId,
-          draft.thinkingOptionId,
+          activeSlot.thinkingOptionId,
+          activeSlot.thinkingOptionId,
           locale,
         ),
       });
     }
     return list;
-  }, [selectedModelEntry, draft.thinkingOptionId, locale, t]);
+  }, [selectedModelEntry, activeSlot.thinkingOptionId, locale, t]);
 
   const modeOptions = useMemo(() => {
     const base = [
@@ -377,20 +497,23 @@ export function MemberEditorModal({
       label: localizeModeLabel(item.id, item.label || item.id, locale),
     }));
     const list = [...base, ...fromProvider];
-    if (draft.modeId && !list.some((item) => item.value === draft.modeId)) {
+    if (activeSlot.modeId && !list.some((item) => item.value === activeSlot.modeId)) {
       list.push({
-        value: draft.modeId,
-        label: localizeModeLabel(draft.modeId, draft.modeId, locale),
+        value: activeSlot.modeId,
+        label: localizeModeLabel(activeSlot.modeId, activeSlot.modeId, locale),
       });
     }
     return list;
-  }, [selectedProviderEntry, draft.modeId, locale, t]);
+  }, [selectedProviderEntry, activeSlot.modeId, locale, t]);
 
   const handleProviderChange = useCallback(
     (nextProvider: Str) => {
+      resetControlsState();
       setProviderError(null);
       setModelError(null);
-      if (nextProvider === AUTO_PROVIDER) {
+      setPoolError(null);
+      if (safeActiveIndex === 0 && nextProvider === AUTO_PROVIDER) {
+        setActiveSlotIndex(0);
         setDraft((current) => ({
           ...current,
           provider: AUTO_PROVIDER,
@@ -398,17 +521,20 @@ export function MemberEditorModal({
           thinkingOptionId: "",
           modeId: "",
           features: {},
+          additionalModels: [],
         }));
         return;
       }
+      if (nextProvider === AUTO_PROVIDER) {
+        return;
+      }
       const nextEntry = providers.find((item) => item.provider === nextProvider);
-      setDraft((current) => {
+      updateActiveSlot((_slot, current) => {
         const resolvedForProvider = nextEntry
           ? resolveRoleFromCatalog(current.roleId.trim() || "custom", [nextEntry])
           : null;
         if (resolvedForProvider) {
           return {
-            ...current,
             provider: nextProvider,
             model: resolvedForProvider.model,
             thinkingOptionId: resolvedForProvider.thinkingOptionId,
@@ -418,7 +544,6 @@ export function MemberEditorModal({
         }
         const nextDefaultModel = pickDefaultModel(nextEntry);
         return {
-          ...current,
           provider: nextProvider,
           model: nextDefaultModel?.id ?? "",
           thinkingOptionId: pickDefaultThinking(nextProvider, nextDefaultModel),
@@ -427,45 +552,119 @@ export function MemberEditorModal({
         };
       });
     },
-    [providers],
+    [resetControlsState, safeActiveIndex, providers, updateActiveSlot],
   );
 
   const handleModelChange = useCallback(
     (nextModelId: Str) => {
       setModelError(null);
+      setPoolError(null);
       const nextModel = selectableModels.find((item) => item.id === nextModelId);
-      setDraft((current) => {
+      updateActiveSlot((slot) => {
         const validThinking =
-          current.thinkingOptionId &&
+          slot.thinkingOptionId &&
           nextModel?.thinkingOptions.some(
-            (opt) => opt.id === current.thinkingOptionId,
+            (opt) => opt.id === slot.thinkingOptionId,
           );
         return {
-          ...current,
+          ...slot,
           model: nextModelId,
           thinkingOptionId: validThinking
-            ? current.thinkingOptionId
+            ? slot.thinkingOptionId
             : (nextModel?.defaultThinkingOptionId ?? ""),
         };
       });
     },
-    [selectableModels],
+    [selectableModels, updateActiveSlot],
   );
 
-  const handleFeatureChange = useCallback((key: Str, value: FeatureValue | null) => {
+  const handleFeatureChange = useCallback(
+    (key: Str, value: FeatureValue | null) => {
+      updateActiveSlot((slot) => {
+        const nextFeatures: FeatureMap = { ...slot.features };
+        if (value === null) {
+          delete nextFeatures[key];
+        } else {
+          nextFeatures[key] = value;
+        }
+        return {
+          ...slot,
+          features: nextFeatures,
+        };
+      });
+    },
+    [updateActiveSlot],
+  );
+
+  const handleConvertAutoToManualPool = useCallback(() => {
+    if (
+      !autoResolvedPreview ||
+      autoResolvedPreview.status !== "auto-matched" ||
+      autoResolvedPreview.resolvedPool.length === 0
+    ) {
+      return;
+    }
+    setProviderError(null);
+    setModelError(null);
+    setPoolError(null);
+    setActiveSlotIndex(0);
+    setDraft((current) =>
+      applySlotsToDraft(current, autoResolvedPreview.resolvedPool),
+    );
+  }, [autoResolvedPreview]);
+
+  const handleAddCandidate = useCallback(() => {
+    if (isAutoProvider || allSlots.length >= MAX_MODEL_POOL_SIZE) return;
+    resetControlsState();
+    setProviderError(null);
+    setModelError(null);
+    setPoolError(null);
+
+    const suggested = findNextCandidateSpec(providers, allSlots);
+    const fallbackProvider =
+      providers.find((entry) => entry.enabled && entry.status === "ready")?.provider ??
+      providers[0]?.provider ??
+      draft.provider;
+    const nextCandidate: MemberModelSpec = suggested ?? {
+      provider: fallbackProvider === AUTO_PROVIDER ? "" : fallbackProvider,
+      model: "",
+      thinkingOptionId: "",
+      modeId: "",
+      features: {},
+    };
+
+    const nextIndex = allSlots.length;
+    setDraft((current) => ({
+      ...current,
+      additionalModels: [...current.additionalModels, cloneSpec(nextCandidate)],
+    }));
+    setActiveSlotIndex(nextIndex);
+  }, [resetControlsState, isAutoProvider, allSlots, providers, draft.provider]);
+
+  const handlePromoteActiveSlot = useCallback(() => {
+    if (safeActiveIndex <= 0) return;
+    resetControlsState();
+    setPoolError(null);
     setDraft((current) => {
-      const nextFeatures: FeatureMap = { ...current.features };
-      if (value === null) {
-        delete nextFeatures[key];
-      } else {
-        nextFeatures[key] = value;
-      }
-      return {
-        ...current,
-        features: nextFeatures,
-      };
+      const slots = getDraftSlots(current);
+      return applySlotsToDraft(current, promotePoolSlotToPrimary(slots, safeActiveIndex));
     });
-  }, []);
+    setActiveSlotIndex(0);
+  }, [resetControlsState, safeActiveIndex]);
+
+  const handleRemoveActiveSlot = useCallback(() => {
+    if (allSlots.length <= 1) return;
+    resetControlsState();
+    setProviderError(null);
+    setModelError(null);
+    setPoolError(null);
+    const nextLength = allSlots.length - 1;
+    setDraft((current) => {
+      const slots = getDraftSlots(current);
+      return applySlotsToDraft(current, removePoolSlot(slots, safeActiveIndex));
+    });
+    setActiveSlotIndex(Math.max(0, Math.min(safeActiveIndex, nextLength - 1)));
+  }, [resetControlsState, allSlots.length, safeActiveIndex]);
 
   const handleSave = useCallback(async () => {
     if (submitting) return;
@@ -499,18 +698,54 @@ export function MemberEditorModal({
       }
     }
 
+    const isAuto = trimmedProvider === AUTO_PROVIDER;
+    const trimmedSlots = isAuto
+      ? []
+      : getDraftSlots(draft).map((slot) => ({
+          provider: slot.provider.trim(),
+          model: slot.model.trim(),
+          thinkingOptionId: slot.thinkingOptionId.trim(),
+          modeId: slot.modeId.trim(),
+          features: { ...slot.features },
+        }));
+
     if (!trimmedProvider) {
+      setActiveSlotIndex(0);
       setProviderError(t("memberModal.providerRequired"));
       hasError = true;
+    } else if (!isAuto) {
+      const missingProviderIdx = trimmedSlots.findIndex(
+        (slot) => !slot.provider || slot.provider.toLowerCase() === AUTO_PROVIDER,
+      );
+      if (missingProviderIdx >= 0) {
+        setActiveSlotIndex(missingProviderIdx);
+        setProviderError(t("memberModal.providerRequired"));
+        hasError = true;
+      } else {
+        setProviderError(null);
+      }
     } else {
       setProviderError(null);
     }
 
-    if (trimmedProvider !== AUTO_PROVIDER && !trimmedModel) {
-      setModelError(t("memberModal.modelRequired"));
-      hasError = true;
+    if (!isAuto) {
+      const missingModelIdx = trimmedSlots.findIndex((slot) => !slot.model);
+      if (missingModelIdx >= 0) {
+        setActiveSlotIndex(missingModelIdx);
+        setModelError(t("memberModal.modelRequired"));
+        hasError = true;
+      } else {
+        setModelError(null);
+      }
     } else {
       setModelError(null);
+    }
+
+    if (!isAuto && hasDuplicatePoolModel(trimmedSlots)) {
+      setPoolError(t("memberModal.duplicatePoolModelError"));
+      hasError = true;
+    } else {
+      setPoolError(null);
     }
 
     if (hasError) return;
@@ -522,8 +757,7 @@ export function MemberEditorModal({
         existingMembers.map((item) => item.id),
       );
 
-    const isAuto = trimmedProvider === AUTO_PROVIDER;
-    const parsed = TeamMemberSchema.parse({
+    const parsed = TeamMemberSchema.safeParse({
       id: finalId,
       roleId: trimmedRoleId,
       name: trimmedName,
@@ -532,14 +766,27 @@ export function MemberEditorModal({
       model: isAuto ? "" : trimmedModel,
       thinkingOptionId: draft.thinkingOptionId.trim(),
       modeId: isAuto ? "" : draft.modeId.trim(),
-      features: isAuto ? {} : draft.features,
+      features: isAuto ? {} : { ...draft.features },
+      additionalModels: isAuto ? [] : trimmedSlots.slice(1),
       responsibilities: draft.responsibilities,
       rolePrompt: draft.rolePrompt,
     });
 
+    if (!parsed.success) {
+      const isDuplicateIssue = parsed.error.issues.some((issue) =>
+        issue.message.toLowerCase().includes("duplicate"),
+      );
+      setPoolError(
+        isDuplicateIssue
+          ? t("memberModal.duplicatePoolModelError")
+          : t("memberModal.poolValidationError"),
+      );
+      return;
+    }
+
     setSubmitting(true);
     try {
-      await onSave(parsed);
+      await onSave(parsed.data);
     } finally {
       setSubmitting(false);
     }
@@ -646,8 +893,8 @@ export function MemberEditorModal({
           borderWidth: 1,
           borderRadius: 8,
           paddingHorizontal: 11,
-          paddingVertical: 9,
-          gap: 4,
+          paddingVertical: 10,
+          gap: 8,
         },
         autoPreviewLabel: {
           color: theme.colors.accent,
@@ -658,6 +905,99 @@ export function MemberEditorModal({
           color: theme.colors.foreground,
           fontSize: 12.5,
         },
+        autoPreviewActionRow: {
+          flexDirection: "row",
+          flexWrap: "wrap",
+          gap: 8,
+        },
+        poolTabBar: {
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          gap: 6,
+        },
+        slotTab: {
+          backgroundColor: theme.colors.surface2,
+          borderColor: theme.colors.border,
+          borderWidth: 1,
+          borderRadius: 999,
+          paddingHorizontal: layout.compact ? 9 : 11,
+          paddingVertical: 5,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 5,
+          maxWidth: "100%",
+        },
+        slotTabActive: {
+          backgroundColor: theme.colors.accent,
+          borderColor: theme.colors.accent,
+        },
+        slotTabText: {
+          color: theme.colors.foreground,
+          fontSize: 12,
+          fontWeight: "500",
+        },
+        slotTabTextActive: {
+          color: theme.colors.accentForeground,
+          fontSize: 12,
+          fontWeight: "600",
+        },
+        slotAddTab: {
+          backgroundColor: theme.colors.surface1,
+          borderColor: theme.colors.border,
+          borderWidth: 1,
+          borderRadius: 999,
+          paddingHorizontal: layout.compact ? 9 : 10,
+          paddingVertical: 5,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
+        },
+        slotAddTabText: {
+          color: theme.colors.accent,
+          fontSize: 12,
+          fontWeight: "600",
+        },
+        slotActionRow: {
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          gap: 8,
+        },
+        chipBtn: {
+          backgroundColor: theme.colors.surface2,
+          borderColor: theme.colors.border,
+          borderWidth: 1,
+          borderRadius: 8,
+          paddingHorizontal: layout.compact ? 10 : 12,
+          paddingVertical: 6,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 5,
+          alignSelf: "flex-start",
+        },
+        chipBtnAccent: {
+          backgroundColor: theme.colors.surface1,
+          borderColor: theme.colors.accent,
+        },
+        chipBtnDanger: {
+          borderColor: theme.colors.statusDanger,
+        },
+        chipBtnText: {
+          color: theme.colors.foreground,
+          fontSize: 12.5,
+          fontWeight: "500",
+        },
+        chipBtnTextAccent: {
+          color: theme.colors.accent,
+          fontSize: 12.5,
+          fontWeight: "600",
+        },
+        chipBtnTextDanger: {
+          color: theme.colors.statusDanger,
+          fontSize: 12.5,
+          fontWeight: "500",
+        },
         mutedText: {
           color: theme.colors.foregroundMuted,
           fontSize: 12.5,
@@ -665,11 +1005,6 @@ export function MemberEditorModal({
         errorText: {
           color: theme.colors.statusDanger,
           fontSize: 12.5,
-        },
-        controlsHeader: {
-          color: theme.colors.foreground,
-          fontSize: 13,
-          fontWeight: "600",
         },
         footerRow: {
           flexDirection: layout.compact ? "column-reverse" : "row",
@@ -712,6 +1047,12 @@ export function MemberEditorModal({
         },
       }),
     [theme, layout.compact],
+  );
+
+  const primarySlotLabel = t("memberModal.primarySlotLabel");
+  const formatCandidateSlotLabel = useCallback(
+    (index: number) => t("memberModal.candidateSlotLabel", { index }),
+    [t],
   );
 
   return (
@@ -841,11 +1182,113 @@ export function MemberEditorModal({
           </SettingsCard>
 
           <SettingsCard>
-            {providerOptions.length > 0 ? (
+            {isMultiModelPool ? (
+              <View style={[styles.fieldBlock, styles.fieldBlockFirst]}>
+                <View style={styles.poolTabBar}>
+                  {allSlots.map((slot, index) => {
+                    const isActive = index === safeActiveIndex;
+                    const rankText =
+                      index === 0
+                        ? primarySlotLabel
+                        : formatCandidateSlotLabel(index + 1);
+                    const shortModel = formatShortModelLabel(slot.model);
+                    const tabLabel = shortModel
+                      ? `${rankText} · ${shortModel}`
+                      : rankText;
+                    return (
+                      <Pressable
+                        key={`slot-${index}`}
+                        accessibilityRole="button"
+                        onPress={() => {
+                          if (index !== safeActiveIndex) {
+                            resetControlsState();
+                          }
+                          setActiveSlotIndex(index);
+                          setProviderError(null);
+                          setModelError(null);
+                        }}
+                        style={[
+                          styles.slotTab,
+                          isActive ? styles.slotTabActive : null,
+                        ]}
+                      >
+                        <Text
+                          numberOfLines={1}
+                          style={
+                            isActive
+                              ? styles.slotTabTextActive
+                              : styles.slotTabText
+                          }
+                        >
+                          {tabLabel}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+
+                  {canAddCandidate ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={handleAddCandidate}
+                      style={styles.slotAddTab}
+                    >
+                      <Text style={styles.slotAddTabText}>
+                        {t("memberModal.addSlotShortAction")}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+
+                <Text style={styles.mutedText}>
+                  {t("memberModal.poolSlotHint")}
+                </Text>
+
+                <View style={styles.slotActionRow}>
+                  {safeActiveIndex > 0 ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={handlePromoteActiveSlot}
+                      style={[styles.chipBtn, styles.chipBtnAccent]}
+                    >
+                      <Icon
+                        name="ArrowUp"
+                        size={13}
+                        color={theme.colors.accent}
+                      />
+                      <Text style={styles.chipBtnTextAccent}>
+                        {t("memberModal.setPrimaryAction")}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={handleRemoveActiveSlot}
+                    style={[styles.chipBtn, styles.chipBtnDanger]}
+                  >
+                    <Icon
+                      name="Trash2"
+                      size={13}
+                      color={theme.colors.statusDanger}
+                    />
+                    <Text style={styles.chipBtnTextDanger}>
+                      {t("memberModal.removeSlotAction")}
+                    </Text>
+                  </Pressable>
+                </View>
+
+                {poolError ? (
+                  <Text accessibilityRole="alert" style={styles.errorText}>
+                    {poolError}
+                  </Text>
+                ) : null}
+              </View>
+            ) : null}
+
+            {providers.length > 0 ? (
               <SettingsSelect<Str>
                 label={t("memberModal.providerLabel")}
                 error={providerError}
-                value={draft.provider}
+                value={activeSlot.provider}
                 options={providerOptions}
                 onValueChange={handleProviderChange}
               />
@@ -855,7 +1298,7 @@ export function MemberEditorModal({
                 error={providerError}
               >
                 <TextInput
-                  value={draft.provider}
+                  value={activeSlot.provider}
                   placeholder={t("memberModal.providerPlaceholder")}
                   placeholderTextColor={theme.colors.foregroundMuted}
                   autoCapitalize="none"
@@ -872,16 +1315,39 @@ export function MemberEditorModal({
                   <Text style={styles.autoPreviewLabel}>
                     {t("memberModal.autoPreviewLabel")}
                   </Text>
-                  <Text style={styles.autoPreviewText}>
-                    {autoResolvedPreview?.status === "auto-matched"
-                      ? t("memberModal.autoPreviewMatched", {
-                          summary: formatMemberSummary(
-                            autoResolvedPreview.member,
-                            locale,
-                          ),
-                        })
-                      : t("memberModal.autoPreviewUnresolved")}
-                  </Text>
+                  {autoResolvedPreview?.status === "auto-matched" &&
+                  autoResolvedPreview.resolvedPool.length > 0 ? (
+                    <>
+                      <ModelPoolPillsList
+                        specs={autoResolvedPreview.resolvedPool}
+                        theme={theme}
+                        compact={layout.compact}
+                        locale={locale}
+                        primaryLabel={primarySlotLabel}
+                        candidateLabel={formatCandidateSlotLabel}
+                      />
+                      <View style={styles.autoPreviewActionRow}>
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={handleConvertAutoToManualPool}
+                          style={[styles.chipBtn, styles.chipBtnAccent]}
+                        >
+                          <Icon
+                            name="SlidersHorizontal"
+                            size={13}
+                            color={theme.colors.accent}
+                          />
+                          <Text style={styles.chipBtnTextAccent}>
+                            {t("memberModal.editAsManualPoolAction")}
+                          </Text>
+                        </Pressable>
+                      </View>
+                    </>
+                  ) : (
+                    <Text style={styles.autoPreviewText}>
+                      {t("memberModal.autoPreviewUnresolved")}
+                    </Text>
+                  )}
                   <Text style={styles.mutedText}>
                     {t("memberModal.autoModeHint")}
                   </Text>
@@ -907,10 +1373,18 @@ export function MemberEditorModal({
                   <Text style={styles.selectChevron}>{"▾"}</Text>
                 </Pressable>
               </SettingsRow>
+            ) : selectableModels.length > 0 ? (
+              <SettingsSelect<Str>
+                label={t("memberModal.modelLabel")}
+                error={modelError}
+                value={activeSlot.model}
+                options={modelOptions}
+                onValueChange={handleModelChange}
+              />
             ) : (
               <SettingsRow label={t("memberModal.modelLabel")} error={modelError}>
                 <TextInput
-                  value={draft.model}
+                  value={activeSlot.model}
                   placeholder="auto/gpt-6.2-sol"
                   placeholderTextColor={theme.colors.foregroundMuted}
                   autoCapitalize="none"
@@ -923,11 +1397,11 @@ export function MemberEditorModal({
 
             <SettingsSelect<Str>
               label={t("memberModal.thinkingLabel")}
-              value={draft.thinkingOptionId || EMPTY_OPTION_VALUE}
+              value={activeSlot.thinkingOptionId || EMPTY_OPTION_VALUE}
               options={thinkingOptions}
               onValueChange={(value) =>
-                setDraft((current) => ({
-                  ...current,
+                updateActiveSlot((slot) => ({
+                  ...slot,
                   thinkingOptionId: value === EMPTY_OPTION_VALUE ? "" : value,
                 }))
               }
@@ -936,15 +1410,34 @@ export function MemberEditorModal({
             {!isAutoProvider ? (
               <SettingsSelect<Str>
                 label={t("memberModal.modeLabel")}
-                value={draft.modeId || EMPTY_OPTION_VALUE}
+                value={activeSlot.modeId || EMPTY_OPTION_VALUE}
                 options={modeOptions}
                 onValueChange={(value) =>
-                  setDraft((current) => ({
-                    ...current,
+                  updateActiveSlot((slot) => ({
+                    ...slot,
                     modeId: value === EMPTY_OPTION_VALUE ? "" : value,
                   }))
                 }
               />
+            ) : null}
+
+            {!isAutoProvider && !isMultiModelPool && canAddCandidate ? (
+              <View style={styles.fieldBlock}>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={handleAddCandidate}
+                  style={styles.chipBtn}
+                >
+                  <Text style={styles.chipBtnText}>
+                    {t("memberModal.addCandidateAction")}
+                  </Text>
+                </Pressable>
+                {poolError ? (
+                  <Text accessibilityRole="alert" style={styles.errorText}>
+                    {poolError}
+                  </Text>
+                ) : null}
+              </View>
             ) : null}
           </SettingsCard>
 
@@ -965,7 +1458,7 @@ export function MemberEditorModal({
               {controls.map((rawControl) => {
                 const control = localizeProviderControl(rawControl, locale);
                 if (control.type === "toggle") {
-                  const rawValue = draft.features[control.key];
+                  const rawValue = activeSlot.features[control.key];
                   const fallbackDefault =
                     typeof controlDefaults[control.key] === "boolean"
                       ? Boolean(controlDefaults[control.key])
@@ -979,13 +1472,16 @@ export function MemberEditorModal({
                       hint={control.description}
                       value={checked}
                       onValueChange={(value) =>
-                        handleFeatureChange(control.key, value)
+                        handleFeatureChange(
+                          control.key,
+                          value === fallbackDefault ? null : value,
+                        )
                       }
                     />
                   );
                 }
 
-                const rawValue = draft.features[control.key];
+                const rawValue = activeSlot.features[control.key];
                 const defaultVal =
                   typeof controlDefaults[control.key] === "string"
                     ? String(controlDefaults[control.key])

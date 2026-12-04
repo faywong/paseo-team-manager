@@ -8,7 +8,8 @@ const matchToleranceMs = 60_000;
 
 type RosterEntry = { startedAtMs: number; completedAtMs: number; snapshot: RosterSnapshot };
 type RosterMatch = { recordedAt: string; snapshot: RosterSnapshot };
-type AgentHistory = { entries: Map<number, RosterEntry>; bindings: Map<string, number> };
+type BoundRosterEntry = RosterEntry & { callId?: string };
+type AgentHistory = { entries: Map<number, BoundRosterEntry>; bindings: Map<string, number> };
 
 function markUsed<Key, Value>(map: Map<Key, Value>, key: Key, value: Value): void {
   map.delete(key);
@@ -33,7 +34,7 @@ export function createRosterHistory({
   return {
     record(agentId: string, entry: RosterEntry): void {
       const history = agents.get(agentId) ?? { entries: new Map(), bindings: new Map() };
-      history.entries.set(nextEntryId++, entry);
+      history.entries.set(nextEntryId++, { ...entry });
       const evictedEntry = evictOldest(history.entries, maxEntriesPerAgent);
       if (evictedEntry !== undefined) {
         for (const [callId, entryId] of history.bindings) {
@@ -55,16 +56,19 @@ export function createRosterHistory({
         const targetMs = Date.parse(parsedTimestamp.data);
         if (!Number.isFinite(targetMs)) return null;
 
-        const boundEntries = new Set(bindings.values());
-        const candidates = Array.from(entries, ([entryId, { startedAtMs, completedAtMs }]) => ({
-          entryId,
-          inWindow: targetMs >= startedAtMs - windowBeforeStartMs && targetMs <= completedAtMs + windowAfterCompletionMs,
-          distance: Math.min(Math.abs(targetMs - startedAtMs), Math.abs(targetMs - completedAtMs)),
-          bound: boundEntries.has(entryId),
-          completedAtMs,
-        })).filter(({ inWindow, distance }) => inWindow || distance <= matchToleranceMs);
+        const candidates = Array.from(entries).flatMap(([entryId, entry]) => {
+          if (callId !== undefined && entry.callId !== undefined && entry.callId !== callId) return [];
+          const { startedAtMs, completedAtMs } = entry;
+          const inWindow = targetMs >= startedAtMs - windowBeforeStartMs && targetMs <= completedAtMs + windowAfterCompletionMs;
+          const distance = Math.min(Math.abs(targetMs - startedAtMs), Math.abs(targetMs - completedAtMs));
+          const alreadyOwned = callId !== undefined && entry.callId === callId;
+          return alreadyOwned || inWindow || distance <= matchToleranceMs
+            ? [{ entryId, inWindow, distance, bound: entry.callId !== undefined, alreadyOwned, completedAtMs }]
+            : [];
+        });
         candidates.sort((a, b) =>
-          Number(b.inWindow) - Number(a.inWindow)
+          Number(b.alreadyOwned) - Number(a.alreadyOwned)
+          || Number(b.inWindow) - Number(a.inWindow)
           || Number(a.bound) - Number(b.bound)
           || a.distance - b.distance
           || b.completedAtMs - a.completedAtMs
@@ -77,6 +81,7 @@ export function createRosterHistory({
       if (!entry) return null;
 
       if (callId !== undefined) {
+        entry.callId = callId;
         markUsed(bindings, callId, matchId);
         evictOldest(bindings, maxBindingsPerAgent);
       }

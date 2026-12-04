@@ -1,23 +1,52 @@
 import { defineAgentTool } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import type { ProviderCatalogEntry, WorkspaceTeamAgent } from "../shared/contracts.ts";
-import { evaluateSubagentSync, resolvePresetMembers, resolveTeamMember, summarizeResolvedMember, type ResolvedTeamMember } from "../shared/catalog-defaults.ts";
+import type { ClearSessionOverridesInput, ClearSessionOverridesOutput, ProviderCatalogEntry, WorkspaceTeamAgent } from "../shared/contracts.ts";
+import { getCatalogControlDefaults, resolvePresetMembers, resolveTeamMember, summarizeResolvedMember, type ResolvedTeamMember } from "../shared/catalog-defaults.ts";
 import { isSubagentLabels, normalizeDirectoryPath, resolveEffectiveTeamConfig, resolveSubagentRoleId } from "../shared/policy.ts";
-import { buildMemberCreateAgentParams, type DriftedSubagentPromptItem } from "../shared/prompt-builder.ts";
-import { RosterSnapshotSchema, type RosterSnapshot } from "../shared/roster-timeline.ts";
+import { buildMemberCreateAgentParams, formatModelPoolCandidates, type DriftedSubagentPromptItem } from "../shared/prompt-builder.ts";
+import { RosterSnapshotSchema } from "../shared/roster-timeline.ts";
+import { evaluateSubagentSync, selectSubagentTargetSpec } from "../shared/team-sync.ts";
 import {
   AUTO_PROVIDER, computeMemberConfigFingerprint, FeatureValueSchema, formatProviderModel, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL,
-  SessionMemberOverrideSchema, type SessionMemberOverridesMap, type TeamMember, type TeamSettingsValues,
+  parseSessionMemberOverrides, SessionMemberOverrideSchema, type SessionMemberOverridesMap, type TeamMember, type TeamSettingsValues,
 } from "../shared/settings.ts";
-import type { HostAgent, HostPaseoApi } from "./paseo-types.ts";
+import type { HostAgent, HostAgentListOptions, HostPaseoApi } from "./paseo-types.ts";
 import type { RosterHistory } from "./roster-history.ts";
 
 type PaseoAgent = HostAgent;
 type PaseoApi = HostPaseoApi;
 type CatalogCache = Pick<import("./provider-catalog-cache.ts").ProviderCatalogCache, "ensureFresh">;
 type CommanderLocation = { id: string; workspaceId: string | null; cwd: string };
+const activeAgentStatuses: HostAgent["status"][] = ["initializing", "idle", "running", "error"];
 
-export async function listWorkspaceAgents(
+export function isActiveCommander(agent: PaseoAgent): boolean {
+  return !agent.background && !agent.archivedAt && !isSubagentLabels(agent.labels) && activeAgentStatuses.includes(agent.status);
+}
+
+async function listAgents(
+  paseo: PaseoApi,
+  options: Pick<HostAgentListOptions, "includeBackground" | "filter">,
+  matches: (agent: PaseoAgent) => boolean,
+  signal?: AbortSignal,
+): Promise<PaseoAgent[]> {
+  const agents = new Map<string, PaseoAgent>();
+  const seenCursors = new Set<string>();
+  let cursor: string | undefined;
+  do {
+    if (signal?.aborted) return [];
+    const { entries, pageInfo } = await paseo.agents.list({ ...options, page: { limit: 200, cursor } });
+    if (signal?.aborted) return [];
+    for (const { agent } of entries) {
+      if (matches(agent) && !agent.archivedAt && (options.includeBackground || !agent.background)) agents.set(agent.id, agent);
+    }
+    cursor = pageInfo.nextCursor ?? undefined;
+    if (cursor && !seenCursors.has(cursor)) seenCursors.add(cursor);
+    else break;
+  } while (cursor);
+  return [...agents.values()];
+}
+
+export function listWorkspaceAgents(
   paseo: PaseoApi,
   { workspaceId, cwd, homeDir, includeBackground = false, signal }: {
     workspaceId: string | null;
@@ -28,23 +57,9 @@ export async function listWorkspaceAgents(
   },
 ): Promise<PaseoAgent[]> {
   const directory = cwd && normalizeDirectoryPath(cwd, homeDir);
-  const agents = new Map<string, PaseoAgent>();
-  const seenCursors = new Set<string>();
-  let cursor: string | undefined;
-  do {
-    if (signal?.aborted) return [];
-    const { entries, pageInfo } = await paseo.agents.list({ includeBackground, page: { limit: 200, cursor } });
-    for (const { agent } of entries) {
-      const inWorkspace = workspaceId
-        ? agent.workspaceId === workspaceId
-        : directory && normalizeDirectoryPath(agent.cwd, homeDir) === directory;
-      if (inWorkspace && !agent.archivedAt && (includeBackground || !agent.background)) agents.set(agent.id, agent);
-    }
-    cursor = pageInfo.nextCursor ?? undefined;
-    if (cursor && !seenCursors.has(cursor)) seenCursors.add(cursor);
-    else break;
-  } while (cursor);
-  return [...agents.values()];
+  return listAgents(paseo, { includeBackground }, (agent) => workspaceId
+    ? agent.workspaceId === workspaceId
+    : Boolean(directory && normalizeDirectoryPath(agent.cwd, homeDir) === directory), signal);
 }
 
 export function toWorkspaceTeamAgent(agent: PaseoAgent): WorkspaceTeamAgent {
@@ -77,28 +92,42 @@ export function planWorkspaceAgentSync(
   commanderId: string,
   resolved: readonly ResolvedTeamMember[],
   presetId: string,
+  catalogProviders: readonly ProviderCatalogEntry[] = [],
 ) {
   const { roleId, parentAgentId, background, status } = view;
   if (!roleId || parentAgentId !== commanderId || background || status === "closed" || agent.archivedAt) return null;
   const target = resolved.find(({ member }) => member.roleId.toLowerCase() === roleId);
-  return evaluateSubagentSync({ ...view, options: agent.options }, target, presetId);
+  const spec = selectSubagentTargetSpec(agent, target);
+  return evaluateSubagentSync({
+    ...view,
+    thinkingOptionId: agent.thinkingOptionId ?? null,
+    effectiveThinkingOptionId: agent.effectiveThinkingOptionId,
+    options: agent.options,
+  }, target, presetId, spec && getCatalogControlDefaults(spec, catalogProviders));
 }
 
 async function listTeamAgents(
   paseo: PaseoApi,
-  commander: CommanderLocation,
-  homeDir: string,
+  commanderId: string,
   resolved: readonly ResolvedTeamMember[],
   presetId: string,
-  { enabled, affectedRoles, signal }: { enabled: boolean; affectedRoles?: ReadonlySet<string>; signal?: AbortSignal },
+  { enabled, affectedRoles, signal, catalogProviders }: {
+    enabled: boolean;
+    affectedRoles?: ReadonlySet<string>;
+    signal?: AbortSignal;
+    catalogProviders: readonly ProviderCatalogEntry[];
+  },
 ) {
   try {
-    const agents = await listWorkspaceAgents(paseo, { ...commander, homeDir, signal });
+    const agents = await listAgents(paseo, {
+      includeBackground: false,
+      filter: { labels: { [PARENT_AGENT_ID_LABEL]: commanderId }, statuses: activeAgentStatuses },
+    }, (agent) => agent.labels?.[PARENT_AGENT_ID_LABEL]?.trim() === commanderId && activeAgentStatuses.includes(agent.status), signal);
     return {
       agents: agents.flatMap((agent) => {
         const view = toWorkspaceTeamAgent(agent);
-        if (!view.roleId || view.status === "closed") return [];
-        const plan = enabled ? planWorkspaceAgentSync(agent, view, commander.id, resolved, presetId) : null;
+        if (!view.roleId) return [];
+        const plan = enabled ? planWorkspaceAgentSync(agent, view, commanderId, resolved, presetId, catalogProviders) : null;
         if (affectedRoles && (!plan || !affectedRoles.has(view.roleId))) return [];
         return [{ ...view, ...plan }];
       }),
@@ -111,16 +140,17 @@ async function listTeamAgents(
 
 export async function listCommanderDriftedSubagents(
   paseo: PaseoApi,
-  commander: CommanderLocation,
-  homeDir: string,
+  commanderId: string,
   resolved: readonly ResolvedTeamMember[],
   presetId: string,
-  { timeoutMs = 1000 }: { timeoutMs?: number } = {},
+  { timeoutMs = 1000, catalogProviders = [] }: { timeoutMs?: number; catalogProviders?: readonly ProviderCatalogEntry[] } = {},
 ): Promise<DriftedSubagentPromptItem[]> {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const listing = listTeamAgents(paseo, commander, homeDir, resolved, presetId, { enabled: true, signal: controller.signal });
+    const listing = listTeamAgents(paseo, commanderId, resolved, presetId, {
+      enabled: true, signal: controller.signal, catalogProviders,
+    });
     const deadline = new Promise<DriftedSubagentPromptItem[]>((resolve) => {
       timer = setTimeout(() => {
         controller.abort();
@@ -174,19 +204,23 @@ async function buildRosterResult(
     name: item.member.name,
     enabled: item.member.enabled,
     responsibilities: item.member.responsibilities,
-    createAgentParams: buildMemberCreateAgentParams(item.member, presetId),
+    createAgentParams: buildMemberCreateAgentParams(item.member, presetId, item.status),
   }));
-  const listing = await listTeamAgents(paseo, agent, homeDir, resolved, presetId, { enabled });
+  const listing = await listTeamAgents(paseo, agent.id, resolved, presetId, { enabled, catalogProviders });
   const text = [
     `## ${preset.name}（\`${presetId}\`）`,
     "",
     `团队模式 ${enabled ? "已开启" : "已关闭"}。`,
     "",
     "### 团队成员",
-    ...members.map(({ name, roleId, enabled: memberEnabled, responsibilities, createAgentParams, status, fallbackReason, overriddenInSession }) =>
-      `- ${name}（\`${roleId}\`，${memberEnabled ? "已启用" : "可选"}，${status}）${overriddenInSession ? " · 当前会话覆盖" : ""}${responsibilities ? ` · ${responsibilities}` : ""}\n  \`${JSON.stringify(createAgentParams)}\`${fallbackReason ? `\n  提示：${fallbackReason}` : ""}`),
+    ...members.flatMap(({ name, roleId, enabled: memberEnabled, responsibilities, createAgentParams, status, fallbackReason, overriddenInSession, poolModels }) => [
+      `- ${name}（\`${roleId}\`，${memberEnabled ? "常驻" : "按需"}，${status}）${overriddenInSession ? " · 当前会话覆盖" : ""}${responsibilities ? ` · ${responsibilities}` : ""}`,
+      `  \`${JSON.stringify(createAgentParams)}\``,
+      ...formatModelPoolCandidates(poolModels).map((line) => `  ${line}`),
+      ...(fallbackReason ? [`  提示：${fallbackReason}`] : []),
+    ]),
     "",
-    "### 工作区团队子智能体",
+    "### 指挥所属团队子智能体",
     ...formatTeamAgents(listing),
     ...(listing.agents.some(({ syncStatus }) => syncStatus === "update-in-place" || syncStatus === "replace-provider")
       ? ["", "下次向上述角色派发任务前，请按当前同步计划更新或复用匹配会话，无需等待用户额外要求换模型。"]
@@ -203,7 +237,7 @@ export async function resolveAgentLiveRosterSnapshot(
   settings: TeamSettingsValues,
   homeDir: string,
   catalogProviders: readonly ProviderCatalogEntry[] | ((cwd: string) => Promise<readonly ProviderCatalogEntry[]>),
-): Promise<RosterSnapshot | null> {
+) {
   const result = await paseo.agents.ref(agentId).refresh();
   const agent = result?.agent;
   if (!agent) return null;
@@ -223,7 +257,7 @@ export function createRosterTool(
   return defineAgentTool({
     name: "team_get_roster",
     title: "当前工作区团队名册",
-    description: "只读查询当前团队预设、成员的 create_agent 参数及工作区已有的团队子智能体。新建前可据此复用同角色会话。",
+    description: "只读查询当前团队预设、成员的 create_agent 参数及本指挥已有的团队子智能体。新建前可据此复用同角色会话。",
     input: z.object({}),
     async execute(_input, { agent, paseo, signal }) {
       const startedAtMs = Date.now();
@@ -301,7 +335,7 @@ function resolveModelOverride(
     }
   }
 
-  const prior = previous?.provider.toLowerCase() === provider.toLowerCase() ? previous : undefined;
+  const prior = previous?.provider.toLowerCase() === provider.toLowerCase() && previous.model === model ? previous : undefined;
   const thinkingOptionId = input.thinkingOptionId === undefined ? prior?.thinkingOptionId : input.thinkingOptionId ?? undefined;
   const features = input.features === undefined ? prior?.features : input.features ?? undefined;
   const parsed = SessionMemberOverrideSchema.safeParse({
@@ -312,48 +346,84 @@ function resolveModelOverride(
   return parsed.success ? { override: parsed.data } : { error: "提供方、模型或成员配置的格式无效。" };
 }
 
+const pendingCommanderWrites = new Map<string, Promise<unknown>>();
+
+async function queueCommanderWrite<T>(agentId: string, operation: () => Promise<T>): Promise<T> {
+  const previous = pendingCommanderWrites.get(agentId);
+  const pending = previous ? previous.then(operation, operation) : Promise.resolve().then(operation);
+  pendingCommanderWrites.set(agentId, pending);
+  try {
+    return await pending;
+  } finally {
+    if (pendingCommanderWrites.get(agentId) === pending) pendingCommanderWrites.delete(agentId);
+  }
+}
+
+function overrideMetadataPatch(overrides: SessionMemberOverridesMap) {
+  return { [METADATA_KEYS.memberOverrides]: Object.keys(overrides).length ? overrides : null };
+}
+
+export async function clearCommanderSessionOverrides(
+  paseo: PaseoApi,
+  { agentId, roleId, clearAll }: ClearSessionOverridesInput,
+  settings: TeamSettingsValues | (() => TeamSettingsValues),
+  homeDir: string,
+): Promise<ClearSessionOverridesOutput> {
+  const fail = (error: string) => ({ ok: false, sessionMemberOverrides: {}, error });
+  const role = roleId?.trim().toLowerCase();
+  if (!clearAll && !role) return fail("请指定 `roleId`，或设置 `clearAll`。");
+  return queueCommanderWrite(agentId, async () => {
+    const handle = paseo.agents.ref(agentId);
+    const current = (await handle.refresh())?.agent;
+    if (!current || !isActiveCommander(current)) return fail("当前团队指挥会话不可用。");
+    const overrides = clearAll ? {} : parseSessionMemberOverrides(current.metadata);
+    if (role) delete overrides[role];
+    const patch = overrideMetadataPatch(overrides);
+    await handle.setMetadata(patch);
+    const { sessionMemberOverrides } = resolveEffectiveTeamConfig({
+      ...current, settings: typeof settings === "function" ? settings() : settings, homeDir,
+      metadata: { ...current.metadata, ...patch },
+    });
+    return { ok: true, sessionMemberOverrides, error: null };
+  }).catch((error: unknown) => fail(`无法清除会话成员模型覆盖。${error instanceof Error ? error.message : String(error)}`));
+}
+
 export function createUpdateMemberModelTool(
   getSettings: () => TeamSettingsValues,
   homeDir: string,
   catalogCache?: CatalogCache,
 ) {
-  const pending = new Map<string, Promise<unknown>>();
   return defineAgentTool({
     name: "team_update_member_model",
     title: "更新当前会话的成员模型",
     description: "按用户要求更新或重置当前指挥会话的成员模型，并返回子智能体同步计划。支持 clear 清除单角色，或 clearAll 恢复全部默认。",
     input: updateMemberModelInput,
-    async execute(input, { agent, paseo }) {
+    async execute(input, { agent, paseo, signal }) {
       const fail = (text: string) => ({ isError: true, text });
       const request = updateMemberModelInput.safeParse(input);
       if (!request.success) return fail(`成员模型更新参数无效。${request.error.issues.map(({ message }) => message).join(" ")}`);
       if (agent.background || agent.parentAgentId?.trim()) return fail("只有团队指挥会话可以更新成员模型。");
-      // Serialize read-modify-write for each commander, using fresh metadata inside the queue.
-      const operation = (pending.get(agent.id) ?? Promise.resolve()).then(async () => {
+      const cancelled = "已取消会话成员模型更新。";
+      const { clear, clearAll } = request.data;
+      const roleId = request.data.roleId?.toLowerCase() ?? "";
+      const outcome = await queueCommanderWrite(agent.id, async () => {
+        if (signal?.aborted) return { error: cancelled };
         const handle = paseo.agents.ref(agent.id);
         const current = (await handle.refresh())?.agent;
-        if (!current || current.background || current.archivedAt || current.status === "closed" || isSubagentLabels(current.labels)) {
-          return fail("当前团队指挥会话不可用。");
-        }
+        if (!current || !isActiveCommander(current)) return { error: "当前团队指挥会话不可用。" };
         const { cwd, workspaceId } = current;
-        const providers = catalogCache ? await catalogCache.ensureFresh(paseo, { cwd }) : [];
+        const providers = !clear && !clearAll && catalogCache ? await catalogCache.ensureFresh(paseo, { cwd }) : [];
         const context = { settings: getSettings(), cwd, workspaceId, homeDir, labels: current.labels };
         const effective = resolveEffectiveTeamConfig({ ...context, metadata: current.metadata });
-        if (!effective.enabled) return fail("当前会话的团队模式已关闭。");
+        if (!effective.enabled) return { error: "当前会话的团队模式已关闭。" };
 
-        const { clear, clearAll } = request.data;
-        const roleId = request.data.roleId?.toLowerCase() ?? "";
-        const nextOverrides = { ...effective.sessionMemberOverrides };
-        let affectedRoles: Set<string>;
-        if (clearAll) {
-          affectedRoles = new Set(Object.keys(nextOverrides));
-          for (const role of affectedRoles) delete nextOverrides[role];
-        } else {
+        const nextOverrides = clearAll ? {} : { ...effective.sessionMemberOverrides };
+        const affectedRoles = new Set(clearAll ? Object.keys(effective.sessionMemberOverrides) : [roleId]);
+        if (!clearAll) {
           const index = effective.basePreset.members.findIndex((item) => item.roleId.toLowerCase() === roleId);
           if (index < 0) {
-            return fail(`当前预设中的可用角色：${effective.preset.members.map((item) => item.roleId).join("、") || "无"}。请指定有效的 \`roleId\`。`);
+            return { error: `当前预设中的可用角色：${effective.preset.members.map((item) => item.roleId).join("、") || "无"}。请指定有效的 \`roleId\`。` };
           }
-          affectedRoles = new Set([roleId]);
           if (clear) {
             delete nextOverrides[roleId];
           } else {
@@ -361,35 +431,37 @@ export function createUpdateMemberModelTool(
             const resolved = resolveTeamMember(effective.preset.members[index], providers, providers.length === 0 ? current.provider : undefined);
             const previous = Object.hasOwn(nextOverrides, roleId) ? nextOverrides[roleId] : undefined;
             const choice = resolveModelOverride(request.data, resolved.member, previous, providers);
-            if (!choice.override) return fail(choice.error);
+            if (!choice.override) return { error: choice.error };
             nextOverrides[roleId] = { ...choice.override, baseFingerprint: computeMemberConfigFingerprint(effective.basePreset.members[index]) };
           }
         }
 
-        const patch = { [METADATA_KEYS.memberOverrides]: Object.keys(nextOverrides).length ? nextOverrides : null };
+        if (signal?.aborted) return { error: cancelled };
+        const patch = overrideMetadataPatch(nextOverrides);
         await handle.setMetadata(patch);
         const { preset, presetId, sessionMemberOverrides } = resolveEffectiveTeamConfig({
           ...context, metadata: { ...current.metadata, ...patch },
         });
-        const { resolved } = resolvePresetMembers(preset, providers, current.provider);
-        const listing = await listTeamAgents(paseo, { id: current.id, cwd, workspaceId: workspaceId ?? null }, homeDir, resolved, presetId, { enabled: true, affectedRoles });
-        return {
-          text: [
-            clearAll ? "已清除当前指挥会话的全部成员模型覆盖。" : clear ? `已清除 \`${roleId}\` 的会话覆盖。` : `已保存 \`${roleId}\` 的会话模型覆盖。`,
-            "", "### 子智能体同步计划", "", ...formatTeamAgents(listing),
-          ].join("\n"),
-          structuredContent: {
-            presetId, sessionMemberOverrides, affectedAgents: listing.agents, agentListError: listing.agentListError,
-            resolvedMembers: resolved.map((item) => summarizeResolvedMember(item, Object.hasOwn(sessionMemberOverrides, item.member.roleId.toLowerCase()))),
-          },
-        };
-      }).catch((error: unknown) => fail(`无法更新会话成员模型。${error instanceof Error ? error.message : String(error)}`));
-      pending.set(agent.id, operation);
-      try {
-        return await operation;
-      } finally {
-        if (pending.get(agent.id) === operation) pending.delete(agent.id);
-      }
+        return { error: null, current, preset, presetId, sessionMemberOverrides, providers, affectedRoles };
+      }).catch((error: unknown) => ({ error: `无法更新会话成员模型。${error instanceof Error ? error.message : String(error)}` }));
+      if (outcome.error !== null) return fail(outcome.error);
+
+      const { current, preset, presetId, sessionMemberOverrides, affectedRoles } = outcome;
+      const providers = (clear || clearAll) && catalogCache
+        ? await catalogCache.ensureFresh(paseo, { cwd: current.cwd }).catch(() => [])
+        : outcome.providers;
+      const { resolved } = resolvePresetMembers(preset, providers, current.provider);
+      const listing = await listTeamAgents(paseo, current.id, resolved, presetId, { enabled: true, affectedRoles, signal, catalogProviders: providers });
+      return {
+        text: [
+          clearAll ? "已清除当前指挥会话的全部成员模型覆盖。" : clear ? `已清除 \`${roleId}\` 的会话覆盖。` : `已保存 \`${roleId}\` 的会话模型覆盖。`,
+          "", "### 子智能体同步计划", "", ...formatTeamAgents(listing),
+        ].join("\n"),
+        structuredContent: {
+          presetId, sessionMemberOverrides, affectedAgents: listing.agents, agentListError: listing.agentListError,
+          resolvedMembers: resolved.map((item) => summarizeResolvedMember(item, Object.hasOwn(sessionMemberOverrides, item.member.roleId.toLowerCase()))),
+        },
+      };
     },
   });
 }

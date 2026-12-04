@@ -1,10 +1,12 @@
 import {
+  pickCatalogDefaultModel,
   resolvePresetMembers,
   type ResolvedTeamMember,
 } from "../shared/catalog-defaults.ts";
 import type {
   ProviderCatalogControl,
   ProviderCatalogEntry,
+  ProviderCatalogModel,
 } from "../shared/contracts.ts";
 import { normalizeDirectoryPath } from "../shared/policy.ts";
 import {
@@ -14,6 +16,7 @@ import {
   TeamMemberSchema,
   TeamPresetSchema,
   type FeatureValue,
+  type MemberModelSpec,
   type SessionMemberOverride,
   type SessionMemberOverridesMap,
   type TeamMember,
@@ -58,6 +61,7 @@ export function isValidRoleId(roleId: Str): Bool {
 export function encodeComposerTeamValue(
   metadata: MetadataMap | null | undefined,
   presets: readonly TeamPreset[],
+  fallbackPresetId?: Str | null,
 ): ComposerTeamValue {
   const enabled = metadata?.[METADATA_KEYS.teamEnabled];
   const rawPresetId = metadata?.[METADATA_KEYS.presetId];
@@ -70,6 +74,14 @@ export function encodeComposerTeamValue(
   if (enabled === true) {
     if (presetId && presets.some((item) => item.id === presetId)) {
       return `${COMPOSER_PRESET_PREFIX}${presetId}`;
+    }
+    const normalizedFallback =
+      typeof fallbackPresetId === "string" ? fallbackPresetId.trim() : "";
+    if (
+      normalizedFallback &&
+      presets.some((item) => item.id === normalizedFallback)
+    ) {
+      return `${COMPOSER_PRESET_PREFIX}${normalizedFallback}`;
     }
     if (presets.length > 0) {
       return `${COMPOSER_PRESET_PREFIX}${presets[0].id}`;
@@ -237,6 +249,16 @@ export function createNewPreset(
   };
 }
 
+function cloneModelSpec(spec: MemberModelSpec): MemberModelSpec {
+  return {
+    provider: spec.provider,
+    model: spec.model,
+    thinkingOptionId: spec.thinkingOptionId,
+    modeId: spec.modeId,
+    features: { ...spec.features },
+  };
+}
+
 export function duplicatePreset(
   presets: readonly TeamPreset[],
   sourceId: Str,
@@ -255,6 +277,7 @@ export function duplicatePreset(
     members: source.members.map((member) => ({
       ...member,
       features: { ...member.features },
+      additionalModels: (member.additionalModels ?? []).map(cloneModelSpec),
     })),
   });
   return {
@@ -291,10 +314,21 @@ export function deletePreset(
     settings.defaultPresetId === presetId || !remaining.some((item) => item.id === settings.defaultPresetId)
       ? remaining[0].id
       : settings.defaultPresetId;
+  const nextWorkspaceOverrides: Record<Str, WorkspaceOverride> = {};
+  for (const [workspaceId, override] of Object.entries(settings.workspaceOverrides)) {
+    if (override.presetId === presetId) {
+      if (override.enabled !== undefined) {
+        nextWorkspaceOverrides[workspaceId] = { enabled: override.enabled };
+      }
+    } else {
+      nextWorkspaceOverrides[workspaceId] = override;
+    }
+  }
   return {
     ...settings,
     presets: remaining,
     defaultPresetId: nextDefault,
+    workspaceOverrides: nextWorkspaceOverrides,
   };
 }
 
@@ -497,7 +531,451 @@ export interface MemberConfigSummaryInput {
   readonly model: Str;
   readonly thinkingOptionId: Str;
   readonly modeId: Str;
-  readonly features: Readonly<Record<Str, FeatureValue>>;
+  readonly features?: Readonly<Record<Str, FeatureValue>>;
+}
+
+export type ModelSpecPillKind =
+  | "provider"
+  | "model"
+  | "thinking"
+  | "mode"
+  | "feature";
+export type ThinkingPillTier = "max" | "high" | "standard";
+export type ModePillTone = "elevated" | "auto" | "safe" | "neutral";
+
+export interface ModelSpecPill {
+  readonly key: Str;
+  readonly kind: ModelSpecPillKind;
+  readonly label: Str;
+  readonly providerKey?: Str;
+  readonly thinkingTier?: ThinkingPillTier;
+  readonly modeTone?: ModePillTone;
+  readonly elevated?: Bool;
+}
+
+export const MAX_MODEL_POOL_SIZE = 6;
+
+const ELEVATED_MODE_IDS = new Set([
+  "fullaccess",
+  "bypasspermissions",
+  "bypass",
+  "yolo",
+]);
+
+const AUTO_MODE_IDS = new Set([
+  "auto",
+  "acceptedits",
+  "default",
+  "defaultpermissions",
+  "autoreview",
+]);
+
+const SAFE_MODE_IDS = new Set(["plan", "readonly"]);
+
+const MAX_THINKING_IDS = new Set([
+  "xhigh",
+  "extrahigh",
+  "extra",
+  "max",
+  "maximum",
+  "ultra",
+]);
+
+export function resolveProviderBrandKey(provider: Str): Str {
+  const normalized = provider.trim().toLowerCase();
+  if (!normalized) return "";
+  if (
+    normalized === "codex" ||
+    normalized === "openai" ||
+    normalized.includes("codex") ||
+    normalized.includes("openai")
+  ) {
+    return "codex";
+  }
+  if (
+    normalized === "antigravity" ||
+    normalized === "gemini" ||
+    normalized === "google" ||
+    normalized.includes("antigravity") ||
+    normalized.includes("gemini")
+  ) {
+    return "antigravity";
+  }
+  if (
+    normalized === "claude" ||
+    normalized === "anthropic" ||
+    normalized === "cc" ||
+    normalized.includes("claude") ||
+    normalized.includes("anthropic")
+  ) {
+    return "claude";
+  }
+  return normalized;
+}
+
+function parseRgbChannel(token: Str): number | null {
+  const trimmed = token.trim();
+  if (!trimmed) return null;
+  if (trimmed.endsWith("%")) {
+    const pct = Number(trimmed.slice(0, -1));
+    if (!Number.isFinite(pct) || pct < 0 || pct > 100) return null;
+    return Math.round((pct / 100) * 255);
+  }
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num < 0 || num > 255) return null;
+  return num;
+}
+
+function parseAlphaToken(token: Str): Bool {
+  const trimmed = token.trim();
+  if (!trimmed) return false;
+  if (trimmed.endsWith("%")) {
+    const pct = Number(trimmed.slice(0, -1));
+    return Number.isFinite(pct) && pct >= 0 && pct <= 100;
+  }
+  const num = Number(trimmed);
+  return Number.isFinite(num) && num >= 0 && num <= 1;
+}
+
+function parseHueDegrees(token: Str): number | null {
+  const match = /^([+-]?(?:\d+(?:\.\d+)?|\.\d+))(deg|rad|grad|turn)?$/i.exec(
+    token.trim(),
+  );
+  if (!match) return null;
+  const raw = Number(match[1]);
+  if (!Number.isFinite(raw)) return null;
+  const unit = (match[2] ?? "deg").toLowerCase();
+  if (unit === "turn") return raw * 360;
+  if (unit === "rad") return (raw * 180) / Math.PI;
+  if (unit === "grad") return raw * 0.9;
+  return raw;
+}
+
+function parsePercentToken(token: Str): number | null {
+  const match = /^([+-]?(?:\d+(?:\.\d+)?|\.\d+))%$/.exec(token.trim());
+  if (!match) return null;
+  const pct = Number(match[1]);
+  if (!Number.isFinite(pct) || pct < 0 || pct > 100) return null;
+  return pct;
+}
+
+function hslToRgb(
+  hueDeg: number,
+  satPct: number,
+  lightPct: number,
+): readonly [number, number, number] {
+  const h = ((hueDeg % 360) + 360) % 360;
+  const s = satPct / 100;
+  const l = lightPct / 100;
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = l - c / 2;
+  let r1 = 0;
+  let g1 = 0;
+  let b1 = 0;
+  if (h < 60) {
+    r1 = c;
+    g1 = x;
+  } else if (h < 120) {
+    r1 = x;
+    g1 = c;
+  } else if (h < 180) {
+    g1 = c;
+    b1 = x;
+  } else if (h < 240) {
+    g1 = x;
+    b1 = c;
+  } else if (h < 300) {
+    r1 = x;
+    b1 = c;
+  } else {
+    r1 = c;
+    b1 = x;
+  }
+  return [
+    Math.round((r1 + m) * 255),
+    Math.round((g1 + m) * 255),
+    Math.round((b1 + m) * 255),
+  ];
+}
+
+function parseCssColorToRgb(
+  color: Str,
+): readonly [number, number, number] | null {
+  const trimmed = color.trim();
+  if (!trimmed) return null;
+
+  if (trimmed.startsWith("#")) {
+    const hex = trimmed.slice(1);
+    if (!/^[0-9a-fA-F]+$/.test(hex)) return null;
+    if (hex.length === 3 || hex.length === 4) {
+      return [
+        Number.parseInt(hex[0] + hex[0], 16),
+        Number.parseInt(hex[1] + hex[1], 16),
+        Number.parseInt(hex[2] + hex[2], 16),
+      ];
+    }
+    if (hex.length === 6 || hex.length === 8) {
+      return [
+        Number.parseInt(hex.slice(0, 2), 16),
+        Number.parseInt(hex.slice(2, 4), 16),
+        Number.parseInt(hex.slice(4, 6), 16),
+      ];
+    }
+    return null;
+  }
+
+  const fnMatch = /^(rgba?|hsla?)\(\s*([^()]+?)\s*\)$/i.exec(trimmed);
+  if (!fnMatch) return null;
+  const fnName = fnMatch[1].toLowerCase();
+  const body = fnMatch[2].trim();
+  if (!body) return null;
+
+  let parts: Str[];
+  let alphaToken: Str | null = null;
+
+  if (body.includes(",")) {
+    if (body.includes("/")) return null;
+    const commaParts = body.split(",").map((part) => part.trim());
+    if (commaParts.length !== 3 && commaParts.length !== 4) return null;
+    parts = commaParts.slice(0, 3);
+    if (commaParts.length === 4) alphaToken = commaParts[3];
+  } else {
+    const slashParts = body.split("/").map((part) => part.trim());
+    if (slashParts.length > 2) return null;
+    const spaceParts = slashParts[0].split(/\s+/).filter(Boolean);
+    if (spaceParts.length !== 3) return null;
+    parts = spaceParts;
+    if (slashParts.length === 2) alphaToken = slashParts[1];
+  }
+
+  if (alphaToken !== null && !parseAlphaToken(alphaToken)) {
+    return null;
+  }
+
+  if (fnName === "rgb" || fnName === "rgba") {
+    const r = parseRgbChannel(parts[0]);
+    const g = parseRgbChannel(parts[1]);
+    const b = parseRgbChannel(parts[2]);
+    if (r === null || g === null || b === null) return null;
+    return [r, g, b];
+  }
+
+  const h = parseHueDegrees(parts[0]);
+  const s = parsePercentToken(parts[1]);
+  const l = parsePercentToken(parts[2]);
+  if (h === null || s === null || l === null) return null;
+  return hslToRgb(h, s, l);
+}
+
+function computeColorLuminance(rgb: readonly [number, number, number]): number {
+  return (rgb[0] * 299 + rgb[1] * 587 + rgb[2] * 114) / 1000;
+}
+
+export function isDarkSurfaceColor(
+  color: Str,
+  foregroundColor?: Str | null,
+): Bool {
+  const surfaceRgb = parseCssColorToRgb(color);
+  if (!surfaceRgb) return false;
+  const surfaceLum = computeColorLuminance(surfaceRgb);
+  if (typeof foregroundColor === "string" && foregroundColor.trim()) {
+    const fgRgb = parseCssColorToRgb(foregroundColor);
+    if (fgRgb) {
+      return surfaceLum < computeColorLuminance(fgRgb);
+    }
+  }
+  return surfaceLum < 128;
+}
+
+function classifyThinkingTier(thinkingId: Str): ThinkingPillTier {
+  const normalized = thinkingId.trim().toLowerCase().replace(/[\s_-]+/g, "");
+  if (MAX_THINKING_IDS.has(normalized)) return "max";
+  if (normalized === "high") return "high";
+  return "standard";
+}
+
+function classifyModeTone(modeId: Str): ModePillTone {
+  const normalized = modeId.trim().toLowerCase().replace(/[\s_-]+/g, "");
+  if (ELEVATED_MODE_IDS.has(normalized)) return "elevated";
+  if (AUTO_MODE_IDS.has(normalized)) return "auto";
+  if (SAFE_MODE_IDS.has(normalized)) return "safe";
+  return "neutral";
+}
+
+export function buildModelSpecPills(
+  spec: MemberConfigSummaryInput,
+  locale?: Str,
+): ModelSpecPill[] {
+  const pills: ModelSpecPill[] = [];
+  const providerTrimmed = spec.provider.trim();
+  const providerLower = providerTrimmed.toLowerCase();
+  const providerKey = resolveProviderBrandKey(providerTrimmed);
+
+  if (providerTrimmed) {
+    pills.push({
+      key: `provider:${providerLower}`,
+      kind: "provider",
+      label: providerLower,
+      providerKey,
+    });
+  }
+
+  const modelTrimmed = spec.model.trim();
+  if (modelTrimmed && providerLower !== AUTO_PROVIDER) {
+    pills.push({
+      key: `model:${modelTrimmed}`,
+      kind: "model",
+      label: modelTrimmed,
+      providerKey,
+    });
+  }
+
+  const thinking = spec.thinkingOptionId.trim();
+  if (thinking) {
+    pills.push({
+      key: `thinking:${thinking}`,
+      kind: "thinking",
+      label: localizeThinkingLabel(thinking, thinking, locale),
+      thinkingTier: classifyThinkingTier(thinking),
+    });
+  }
+
+  const mode = spec.modeId.trim();
+  if (mode) {
+    const modeTone = classifyModeTone(mode);
+    pills.push({
+      key: `mode:${mode}`,
+      kind: "mode",
+      label: localizeModeLabel(mode, mode, locale),
+      modeTone,
+      elevated: modeTone === "elevated",
+    });
+  }
+
+  const featureEntries = Object.entries(spec.features ?? {}).sort(([a], [b]) =>
+    a.localeCompare(b),
+  );
+  for (const [key, value] of featureEntries) {
+    pills.push({
+      key: `feature:${key}`,
+      kind: "feature",
+      label: formatLocalizedFeatureEntry(key, value, locale),
+    });
+  }
+  return pills;
+}
+
+export function promotePoolSlotToPrimary(
+  slots: readonly MemberModelSpec[],
+  index: number,
+): MemberModelSpec[] {
+  const cloned = slots.map(cloneModelSpec);
+  if (index <= 0 || index >= cloned.length) return cloned;
+  const target = cloned[index];
+  return [target, ...cloned.slice(0, index), ...cloned.slice(index + 1)];
+}
+
+export function removePoolSlot(
+  slots: readonly MemberModelSpec[],
+  index: number,
+): MemberModelSpec[] {
+  const cloned = slots.map(cloneModelSpec);
+  if (cloned.length <= 1 || index < 0 || index >= cloned.length) return cloned;
+  return [...cloned.slice(0, index), ...cloned.slice(index + 1)];
+}
+
+export function hasDuplicatePoolModel(
+  slots: readonly Pick<MemberModelSpec, "provider" | "model">[],
+): Bool {
+  const seen = new Set<Str>();
+  for (const slot of slots) {
+    const provider = slot.provider.trim().toLowerCase();
+    const model = slot.model.trim();
+    if (!provider || !model) continue;
+    const key = `${provider}/${model}`;
+    if (seen.has(key)) return true;
+    seen.add(key);
+  }
+  return false;
+}
+
+function pickCandidateModelFromEntry(
+  entry: ProviderCatalogEntry,
+  usedPairs: ReadonlySet<Str>,
+): ProviderCatalogModel | null {
+  const providerKey = entry.provider.trim().toLowerCase();
+  const unusedModels = entry.models.filter(
+    (model) => !usedPairs.has(`${providerKey}/${model.id.trim()}`),
+  );
+  return (
+    pickCatalogDefaultModel(
+      { provider: entry.provider, models: unusedModels },
+      { excludeHighCost: true },
+    ) ?? null
+  );
+}
+
+function buildCandidateSpecFromCatalog(
+  entry: ProviderCatalogEntry,
+  model: ProviderCatalogModel,
+): MemberModelSpec {
+  const providerKey = entry.provider.trim().toLowerCase();
+  const thinkingOptionId =
+    providerKey === "codex" &&
+    model.thinkingOptions.some((opt) => opt.id === "xhigh")
+      ? "xhigh"
+      : (model.defaultThinkingOptionId ??
+          model.thinkingOptions.find((opt) => opt.isDefault)?.id ??
+          "");
+  const supportsDefaultServiceTier = entry.controls.some(
+    (control) =>
+      control.type === "select" &&
+      control.key === "service_tier" &&
+      control.choices.some((choice) => choice.value === "default"),
+  );
+  return {
+    provider: entry.provider,
+    model: model.id,
+    thinkingOptionId,
+    modeId: "",
+    features: supportsDefaultServiceTier ? { service_tier: "default" } : {},
+  };
+}
+
+export function findNextCandidateSpec(
+  providers: readonly ProviderCatalogEntry[],
+  existingSpecs: readonly Pick<MemberModelSpec, "provider" | "model">[],
+): MemberModelSpec | null {
+  const usedProviders = new Set<Str>();
+  const usedPairs = new Set<Str>();
+  for (const spec of existingSpecs) {
+    const provider = spec.provider.trim().toLowerCase();
+    const model = spec.model.trim();
+    if (provider && provider !== AUTO_PROVIDER) {
+      usedProviders.add(provider);
+      if (model) {
+        usedPairs.add(`${provider}/${model}`);
+      }
+    }
+  }
+
+  const readyProviders = providers.filter(
+    (entry) => entry.enabled && entry.status === "ready",
+  );
+
+  for (const entry of readyProviders) {
+    if (usedProviders.has(entry.provider.trim().toLowerCase())) continue;
+    const model = pickCandidateModelFromEntry(entry, usedPairs);
+    if (model) return buildCandidateSpecFromCatalog(entry, model);
+  }
+
+  for (const entry of readyProviders) {
+    const model = pickCandidateModelFromEntry(entry, usedPairs);
+    if (model) return buildCandidateSpecFromCatalog(entry, model);
+  }
+
+  return null;
 }
 
 export function formatMemberConfigSummary(
@@ -505,19 +983,9 @@ export function formatMemberConfigSummary(
   locale?: Str,
 ): Str {
   const parts: Str[] = [formatProviderModel(member.provider, member.model)];
-  if (member.thinkingOptionId.trim()) {
-    const thinking = member.thinkingOptionId.trim();
-    parts.push(localizeThinkingLabel(thinking, thinking, locale));
-  }
-  if (member.modeId.trim()) {
-    const mode = member.modeId.trim();
-    parts.push(localizeModeLabel(mode, mode, locale));
-  }
-  const featureEntries = Object.entries(member.features).sort(([a], [b]) =>
-    a.localeCompare(b),
-  );
-  for (const [key, value] of featureEntries) {
-    parts.push(formatLocalizedFeatureEntry(key, value, locale));
+  for (const pill of buildModelSpecPills(member, locale)) {
+    if (pill.kind === "provider" || pill.kind === "model") continue;
+    parts.push(pill.label);
   }
   return parts.join(" · ");
 }
@@ -538,6 +1006,7 @@ export function lockPresetMembersToHost(
       return {
         ...item.member,
         features: { ...item.member.features },
+        additionalModels: item.member.additionalModels.map(cloneModelSpec),
       };
     }
     return item.configured;
@@ -558,6 +1027,7 @@ export function setAllPresetMembersAuto(preset: TeamPreset): TeamPreset {
       thinkingOptionId: "",
       modeId: "",
       features: {},
+      additionalModels: [],
     })),
   };
 }
@@ -573,6 +1043,7 @@ export function applyResolvedFallbackToMember(
         ? {
             ...resolved.member,
             features: { ...resolved.member.features },
+            additionalModels: resolved.member.additionalModels.map(cloneModelSpec),
           }
         : member,
     ),
@@ -609,6 +1080,85 @@ export function formatSessionOverrideTarget(
     },
     locale,
   );
+}
+
+export type PresetTextFieldKey =
+  | "name"
+  | "description"
+  | "commanderExtraInstructions";
+
+export interface PresetTextFieldPatch {
+  readonly presetId: Str;
+  readonly field: PresetTextFieldKey;
+  readonly value: Str;
+}
+
+export function applyPresetTextFieldPatches(
+  base: TeamSettingsValues,
+  patches: readonly PresetTextFieldPatch[],
+): TeamSettingsValues {
+  if (patches.length === 0) return base;
+  let nextPresets = base.presets;
+  for (const patch of patches) {
+    nextPresets = updatePreset(nextPresets, patch.presetId, {
+      [patch.field]: patch.value,
+    });
+  }
+  return {
+    ...base,
+    presets: nextPresets,
+  };
+}
+
+export interface ManualPoolAvailabilitySummary {
+  readonly unavailableIndices: readonly number[];
+  readonly unavailableLabels: readonly Str[];
+  readonly primaryPromoted: Bool;
+  readonly activeSpec: MemberConfigSummaryInput | null;
+}
+
+export function inspectManualPoolAvailability(
+  configuredSpecs: readonly MemberModelSpec[],
+  resolved: ResolvedTeamMember | undefined,
+  hasCatalog: Bool,
+): ManualPoolAvailabilitySummary | null {
+  if (
+    !hasCatalog ||
+    configuredSpecs.length <= 1 ||
+    !resolved ||
+    resolved.status !== "explicit"
+  ) {
+    return null;
+  }
+
+  const readyKeys = new Set(
+    resolved.resolvedPool.map(
+      (spec) => `${spec.provider.trim().toLowerCase()}/${spec.model.trim()}`,
+    ),
+  );
+  const unavailableIndices: number[] = [];
+  const unavailableLabels: Str[] = [];
+
+  for (let i = 0; i < configuredSpecs.length; i += 1) {
+    const spec = configuredSpecs[i];
+    const key = `${spec.provider.trim().toLowerCase()}/${spec.model.trim()}`;
+    if (!readyKeys.has(key)) {
+      unavailableIndices.push(i);
+      unavailableLabels.push(formatProviderModel(spec.provider, spec.model));
+    }
+  }
+
+  if (unavailableIndices.length === 0) {
+    return null;
+  }
+
+  const activeSpec = resolved.resolvedPool[0] ?? null;
+  return {
+    unavailableIndices,
+    unavailableLabels,
+    primaryPromoted: unavailableIndices.includes(0) && activeSpec !== null,
+    activeSpec,
+  };
 }
 
 export function updateWorkspaceOverride(

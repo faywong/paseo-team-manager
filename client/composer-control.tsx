@@ -1,4 +1,8 @@
-import { useComposer, useTranslation } from "@getpaseo/plugin/client";
+import {
+  useComposer,
+  useTranslation,
+  type PluginComposerItemProps,
+} from "@getpaseo/plugin/client";
 import { Select } from "@getpaseo/plugin/client/ui";
 import { useCallback, useMemo } from "react";
 import { TEAM_MANAGER_ICON } from "../shared/icon.ts";
@@ -13,21 +17,40 @@ import {
   type ComposerTeamValue,
 } from "./team-state.ts";
 
-export function ComposerTeamControl() {
+export function ComposerTeamControl(props: PluginComposerItemProps) {
   const { t } = useTranslation(messages);
   const composer = useComposer();
   const { values, saving } = useTeamSettingsStore();
 
+  const workspaceId =
+    typeof (props as { readonly workspaceId?: unknown }).workspaceId === "string"
+      ? (props as { readonly workspaceId?: string }).workspaceId
+      : typeof (composer as { readonly workspaceId?: unknown }).workspaceId === "string"
+        ? (composer as { readonly workspaceId?: string }).workspaceId
+        : undefined;
+
+  const fallbackPresetId =
+    (workspaceId ? values.workspaceOverrides[workspaceId]?.presetId : undefined) ??
+    values.defaultPresetId;
+
   const currentValue = useMemo(
-    () => encodeComposerTeamValue(composer.agent.metadata, values.presets),
-    [composer.agent.metadata, values.presets],
+    () =>
+      encodeComposerTeamValue(
+        composer.agent.metadata,
+        values.presets,
+        fallbackPresetId,
+      ),
+    [composer.agent.metadata, values.presets, fallbackPresetId],
   );
 
   const defaultPreset = useMemo(
     () =>
+      (fallbackPresetId
+        ? values.presets.find((item) => item.id === fallbackPresetId)
+        : undefined) ??
       values.presets.find((item) => item.id === values.defaultPresetId) ??
       values.presets[0],
-    [values.presets, values.defaultPresetId],
+    [values.presets, values.defaultPresetId, fallbackPresetId],
   );
 
   const options = useMemo(() => {
