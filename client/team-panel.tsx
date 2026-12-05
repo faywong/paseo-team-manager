@@ -27,16 +27,21 @@ import {
   type WorkspaceTeamStateOutput,
 } from "../shared/contracts.ts";
 import { TEAM_MANAGER_ICON } from "../shared/icon.ts";
+import { isSubagentLabels } from "../shared/policy.ts";
 import {
   AUTO_PROVIDER,
   formatProviderModel,
+  getMemberMaxConcurrency,
   getMemberModelSpecs,
   METADATA_KEYS,
+  PARENT_AGENT_ID_LABEL,
   type TeamMember,
 } from "../shared/settings.ts";
 import { messages } from "./messages.ts";
 import {
+  getParallelBadgePalette,
   getPoolBadgePalette,
+  getWorktreeBadgePalette,
   ModelPoolPillsList,
 } from "./model-spec-pills.tsx";
 import {
@@ -45,7 +50,10 @@ import {
   useTeamSettingsStore,
 } from "./settings-store.ts";
 import {
+  computeRoleSlotCounts,
   formatSessionOverrideTarget,
+  formatWorktreeShortPath,
+  groupPanelSubagents,
   localizeModeLabel,
   localizeThinkingLabel,
   updateWorkspaceOverride,
@@ -132,19 +140,6 @@ function getPanelMemberPoolSpecs(
   return [];
 }
 
-function sortWorkspaceAgents(
-  agents: readonly WorkspaceTeamAgent[],
-): WorkspaceTeamAgent[] {
-  return [...agents].sort((a, b) => {
-    if (a.isCommander !== b.isCommander) return a.isCommander ? -1 : 1;
-    if (a.background !== b.background) return a.background ? 1 : -1;
-    const aClosed = a.status === "closed";
-    const bClosed = b.status === "closed";
-    if (aClosed !== bClosed) return aClosed ? 1 : -1;
-    return b.updatedAt.localeCompare(a.updatedAt);
-  });
-}
-
 function TeamPanelView({
   workspaceId,
   agentId,
@@ -171,22 +166,6 @@ function TeamPanelView({
     (workspace) => workspace.directory,
   );
 
-  const workspaceAgentsQuery = useMemo(
-    () => ({
-      where: (agent: PluginAgentSnapshot) => agent.workspaceId === workspaceId,
-    }),
-    [workspaceId],
-  );
-  const workspaceAgentRefs = useAgents(workspaceAgentsQuery);
-  const workspaceAgentIdsKey = useMemo(
-    () =>
-      workspaceAgentRefs
-        .map((ref) => ref.id)
-        .sort()
-        .join(","),
-    [workspaceAgentRefs],
-  );
-
   const [state, setState] = useState<NullableState>(null);
   const [loading, setLoading] = useState<Bool>(true);
   const [refreshing, setRefreshing] = useState<Bool>(false);
@@ -196,6 +175,63 @@ function TeamPanelView({
   stateRef.current = state;
   const reqIdRef = useRef(0);
   const scopeKeyRef = useRef<Str>("");
+
+  const workspaceCommanderQuery = useMemo(
+    () => ({
+      where: (agent: PluginAgentSnapshot) =>
+        agent.workspaceId === workspaceId &&
+        !agent.background &&
+        !isSubagentLabels(agent.labels),
+    }),
+    [workspaceId],
+  );
+  const workspaceCommanderRefs = useAgents(workspaceCommanderQuery);
+
+  const trackedCommanderIdsKey = useMemo(() => {
+    const ids = new Set<Str>();
+    if (agentId) ids.add(agentId);
+    if (state?.activeCommanderId) ids.add(state.activeCommanderId);
+    for (const ref of workspaceCommanderRefs) {
+      ids.add(ref.id);
+    }
+    if (state?.agents) {
+      for (const item of state.agents) {
+        if (item.isCommander) ids.add(item.agentId);
+      }
+    }
+    return [...ids].sort().join(",");
+  }, [agentId, state?.activeCommanderId, state?.agents, workspaceCommanderRefs]);
+
+  const trackedCommanderIdSet = useMemo(
+    () =>
+      new Set(trackedCommanderIdsKey ? trackedCommanderIdsKey.split(",") : []),
+    [trackedCommanderIdsKey],
+  );
+
+  const panelAgentsQuery = useMemo(
+    () => ({
+      where: (agent: PluginAgentSnapshot) => {
+        if (agent.workspaceId === workspaceId) return true;
+        const parentId =
+          agent.labels?.[PARENT_AGENT_ID_LABEL]?.trim() ||
+          agent.parentAgentId?.trim() ||
+          "";
+        return Boolean(parentId && trackedCommanderIdSet.has(parentId));
+      },
+      groupBy: (agent: PluginAgentSnapshot) =>
+        `${agent.id}|${agent.status}|${agent.workspaceId}`,
+    }),
+    [workspaceId, trackedCommanderIdSet],
+  );
+  const panelAgentGroups = useAgents(panelAgentsQuery);
+  const panelAgentsSignature = useMemo(
+    () =>
+      panelAgentGroups
+        .map((group) => group.key)
+        .sort()
+        .join(","),
+    [panelAgentGroups],
+  );
 
   const loadState = useCallback(
     async (options?: { readonly silent?: Bool }) => {
@@ -261,7 +297,7 @@ function TeamPanelView({
     agentId,
     revision,
     settingsRevision,
-    workspaceAgentIdsKey,
+    panelAgentsSignature,
     agentDisplaySignature,
   ]);
 
@@ -441,10 +477,38 @@ function TeamPanelView({
     return map;
   }, [state]);
 
-  const sortedAgents = useMemo(
-    () => (state ? sortWorkspaceAgents(state.agents) : []),
+  const slotCommanderId = useMemo(() => {
+    if (!state) return agentId ?? null;
+    if (agentId) {
+      const current = state.agents.find((item) => item.agentId === agentId);
+      if (current && !current.isCommander) {
+        return current.parentAgentId ?? null;
+      }
+      return agentId;
+    }
+    return state.activeCommanderId ?? null;
+  }, [state, agentId]);
+
+  const roleSlotCounts = useMemo(
+    () => computeRoleSlotCounts(state?.agents ?? [], slotCommanderId),
+    [state?.agents, slotCommanderId],
+  );
+
+  const memberNameByRoleId = useMemo(() => {
+    const map = new Map<Str, Str>();
+    if (state?.activePreset.members) {
+      for (const member of state.activePreset.members) {
+        map.set(member.roleId.toLowerCase(), member.name);
+      }
+    }
+    return map;
+  }, [state?.activePreset.members]);
+
+  const groupedAgentEntries = useMemo(
+    () => (state ? groupPanelSubagents(state.agents) : []),
     [state],
   );
+  const totalAgentCount = state?.agents.length ?? 0;
 
   const effectiveAgentStatus = useMemo(() => {
     if (agentStatus) return agentStatus;
@@ -456,6 +520,18 @@ function TeamPanelView({
 
   const poolBadgePalette = useMemo(
     () => getPoolBadgePalette(theme.colors.surface0, theme.colors.foreground),
+    [theme.colors.surface0, theme.colors.foreground],
+  );
+
+  const parallelBadgePalette = useMemo(
+    () =>
+      getParallelBadgePalette(theme.colors.surface0, theme.colors.foreground),
+    [theme.colors.surface0, theme.colors.foreground],
+  );
+
+  const worktreeBadgePalette = useMemo(
+    () =>
+      getWorktreeBadgePalette(theme.colors.surface0, theme.colors.foreground),
     [theme.colors.surface0, theme.colors.foreground],
   );
 
@@ -547,6 +623,14 @@ function TeamPanelView({
           backgroundColor: poolBadgePalette.bg,
           borderColor: poolBadgePalette.border,
         },
+        pillParallel: {
+          backgroundColor: parallelBadgePalette.bg,
+          borderColor: parallelBadgePalette.border,
+        },
+        pillWorktree: {
+          backgroundColor: worktreeBadgePalette.bg,
+          borderColor: worktreeBadgePalette.border,
+        },
         pillTextSuccess: {
           color: theme.colors.statusSuccess,
           fontSize: 12,
@@ -564,6 +648,16 @@ function TeamPanelView({
         },
         pillTextPool: {
           color: poolBadgePalette.text,
+          fontSize: 12,
+          fontWeight: "600",
+        },
+        pillTextParallel: {
+          color: parallelBadgePalette.text,
+          fontSize: 12,
+          fontWeight: "600",
+        },
+        pillTextWorktree: {
+          color: worktreeBadgePalette.text,
           fontSize: 12,
           fontWeight: "600",
         },
@@ -669,8 +763,49 @@ function TeamPanelView({
           alignItems: layout.compact ? "flex-start" : "center",
           gap: 6,
         },
+        roleGroupBox: {
+          borderColor: theme.colors.border,
+          borderWidth: 1,
+          borderRadius: 10,
+          backgroundColor: theme.colors.surface0,
+          padding: layout.compact ? 8 : 10,
+          gap: 8,
+        },
+        roleGroupHeader: {
+          flexDirection: layout.compact ? "column" : "row",
+          justifyContent: "space-between",
+          alignItems: layout.compact ? "flex-start" : "center",
+          gap: 6,
+        },
+        roleGroupTitleRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          flexWrap: "wrap",
+          gap: 6,
+        },
+        roleGroupTitle: {
+          color: theme.colors.foreground,
+          fontSize: 13,
+          fontWeight: "600",
+        },
+        roleGroupMetaAccent: {
+          color: theme.colors.accent,
+          fontSize: 12,
+          fontWeight: "600",
+        },
+        worktreeMetaText: {
+          color: worktreeBadgePalette.text,
+          fontSize: 12,
+          flexShrink: 1,
+        },
       }),
-    [theme, layout.compact, poolBadgePalette],
+    [
+      theme,
+      layout.compact,
+      poolBadgePalette,
+      parallelBadgePalette,
+      worktreeBadgePalette,
+    ],
   );
 
   const renderMemberCard = (member: TeamMember, isOptional: Bool) => {
@@ -679,6 +814,24 @@ function TeamPanelView({
       resolved?.status === "fallback-host" ||
       resolved?.status === "fallback-caller";
     const poolSpecs = getPanelMemberPoolSpecs(member, resolved);
+    const maxConcurrency =
+      resolved?.maxConcurrency ?? getMemberMaxConcurrency(member);
+    const slotCounts = roleSlotCounts[member.roleId.toLowerCase()];
+    const runningCount = slotCounts?.runningCount ?? 0;
+    const idleCount = slotCounts?.idleCount ?? 0;
+    const showSlotSummary =
+      maxConcurrency >= 2 || runningCount > 0 || idleCount > 0;
+    const isAtCapacity = runningCount >= maxConcurrency;
+    const slotPillStyle = isAtCapacity
+      ? styles.pillWarning
+      : runningCount > 0
+        ? styles.pillAccent
+        : styles.pillDisabled;
+    const slotTextStyle = isAtCapacity
+      ? styles.pillTextWarning
+      : runningCount > 0
+        ? styles.pillTextAccent
+        : styles.pillTextMuted;
 
     return (
       <View key={member.id} style={styles.itemCard}>
@@ -708,6 +861,26 @@ function TeamPanelView({
               <Text style={styles.pillTextPool}>
                 {t("panel.poolCountBadge", {
                   count: poolSpecs.length,
+                })}
+              </Text>
+            </View>
+          ) : null}
+          {maxConcurrency >= 2 ? (
+            <View style={[styles.pillBadge, styles.pillParallel]}>
+              <Text style={styles.pillTextParallel}>
+                {t("panel.parallelBadge", {
+                  count: maxConcurrency,
+                })}
+              </Text>
+            </View>
+          ) : null}
+          {showSlotSummary ? (
+            <View style={[styles.pillBadge, slotPillStyle]}>
+              <Text style={slotTextStyle}>
+                {t("panel.slotSummaryBadge", {
+                  running: runningCount,
+                  max: maxConcurrency,
+                  idle: idleCount,
                 })}
               </Text>
             </View>
@@ -753,6 +926,138 @@ function TeamPanelView({
         ) : null}
         {!isOptional && member.responsibilities.trim() ? (
           <Text style={styles.mutedText}>{member.responsibilities.trim()}</Text>
+        ) : null}
+      </View>
+    );
+  };
+
+  const renderAgentCard = (item: WorkspaceTeamAgent) => {
+    const dotColor = getStatusColor(item.status, theme.colors);
+    const providerLabel = formatProviderModel(
+      item.provider,
+      item.model ?? "",
+    );
+    const showUpdateInPlace =
+      item.status !== "closed" && item.syncStatus === "update-in-place";
+    const showReplaceProvider =
+      item.status !== "closed" && item.syncStatus === "replace-provider";
+    const isExternalWorktree = item.isExternalWorktree === true;
+    const worktreePath = isExternalWorktree
+      ? formatWorktreeShortPath(item.cwd, item.agentWorkspaceId)
+      : null;
+
+    return (
+      <View key={item.agentId} style={styles.itemCard}>
+        <View style={styles.itemHeader}>
+          <View style={styles.itemTitleRow}>
+            <View
+              style={[styles.statusDot, { backgroundColor: dotColor }]}
+            />
+            <Text style={styles.itemTitle}>
+              {item.title || item.agentId}
+            </Text>
+
+            {item.isCommander ? (
+              <View style={[styles.pillBadge, styles.pillAccent]}>
+                <Text style={styles.pillTextAccent}>
+                  {t("panel.commanderBadge")}
+                </Text>
+              </View>
+            ) : item.roleId ? (
+              <View style={[styles.pillBadge, styles.pillEnabled]}>
+                <Text style={styles.pillTextSuccess}>{item.roleId}</Text>
+              </View>
+            ) : (
+              <View style={[styles.pillBadge, styles.pillDisabled]}>
+                <Text style={styles.pillTextMuted}>
+                  {t("panel.subagentBadge")}
+                </Text>
+              </View>
+            )}
+
+            {isExternalWorktree ? (
+              <View style={[styles.pillBadge, styles.pillWorktree]}>
+                <Text style={styles.pillTextWorktree}>
+                  {t("panel.worktreeBadge")}
+                </Text>
+              </View>
+            ) : null}
+
+            {showUpdateInPlace ? (
+              <View style={[styles.pillBadge, styles.pillWarning]}>
+                <Text style={styles.pillTextWarning}>
+                  {t("panel.syncUpdateInPlaceBadge")}
+                </Text>
+              </View>
+            ) : showReplaceProvider ? (
+              <View style={[styles.pillBadge, styles.pillWarning]}>
+                <Text style={styles.pillTextWarning}>
+                  {t("panel.syncReplaceProviderBadge")}
+                </Text>
+              </View>
+            ) : null}
+
+            {item.background ? (
+              <View style={[styles.pillBadge, styles.pillDisabled]}>
+                <Text style={styles.pillTextMuted}>
+                  {t("panel.backgroundBadge")}
+                </Text>
+              </View>
+            ) : null}
+          </View>
+
+          {navigation?.openAgent ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => navigation.openAgent({ agentId: item.agentId })}
+              style={styles.btn}
+            >
+              <Icon
+                name="ExternalLink"
+                size={13}
+                color={theme.colors.foreground}
+              />
+              <Text style={styles.btnText}>{t("panel.openAgentAction")}</Text>
+            </Pressable>
+          ) : null}
+        </View>
+
+        <Text style={styles.mutedText}>
+          {t(getStatusLabelKey(item.status))} · {providerLabel}
+          {item.thinkingOptionId
+            ? ` · ${localizeThinkingLabel(item.thinkingOptionId, item.thinkingOptionId, locale)}`
+            : ""}
+          {item.modeId
+            ? ` · ${localizeModeLabel(item.modeId, item.modeId, locale)}`
+            : ""}
+        </Text>
+
+        {worktreePath ? (
+          <Text
+            style={styles.worktreeMetaText}
+            numberOfLines={1}
+            ellipsizeMode="middle"
+          >
+            {t("panel.worktreePathLabel", { path: worktreePath })}
+          </Text>
+        ) : null}
+
+        {showUpdateInPlace ? (
+          <Text style={styles.warningText}>
+            {item.targetProviderModel
+              ? t("panel.syncUpdateInPlaceHint", {
+                  target: item.targetProviderModel,
+                })
+              : (item.syncReason ?? "")}
+          </Text>
+        ) : showReplaceProvider ? (
+          <Text style={styles.warningText}>
+            {item.targetProviderModel
+              ? t("panel.syncReplaceProviderHint", {
+                  target: item.targetProviderModel,
+                })
+              : (item.syncReason ?? "")}
+          </Text>
         ) : null}
       </View>
     );
@@ -1115,129 +1420,57 @@ function TeamPanelView({
       {/* Workspace Sessions & Subagents Card */}
       <View style={styles.card}>
         <Text style={styles.sectionTitle}>
-          {t("panel.agentsTitle", { count: sortedAgents.length })}
+          {t("panel.agentsTitle", { count: totalAgentCount })}
         </Text>
 
-        {sortedAgents.length === 0 ? (
+        {groupedAgentEntries.length === 0 ? (
           <Text style={styles.mutedText}>{t("panel.noAgents")}</Text>
         ) : (
           <View style={styles.listGap}>
-            {sortedAgents.map((item) => {
-              const dotColor = getStatusColor(item.status, theme.colors);
-              const providerLabel = formatProviderModel(
-                item.provider,
-                item.model ?? "",
-              );
-              const showUpdateInPlace =
-                item.status !== "closed" &&
-                item.syncStatus === "update-in-place";
-              const showReplaceProvider =
-                item.status !== "closed" &&
-                item.syncStatus === "replace-provider";
+            {groupedAgentEntries.map((entry) => {
+              if (entry.kind === "agent") {
+                return renderAgentCard(entry.agent);
+              }
+              const roleDisplayName = memberNameByRoleId.get(entry.roleId);
               return (
-                <View key={item.agentId} style={styles.itemCard}>
-                  <View style={styles.itemHeader}>
-                    <View style={styles.itemTitleRow}>
-                      <View
-                        style={[
-                          styles.statusDot,
-                          { backgroundColor: dotColor },
-                        ]}
-                      />
-                      <Text style={styles.itemTitle}>
-                        {item.title || item.agentId}
-                      </Text>
-
-                      {item.isCommander ? (
-                        <View style={[styles.pillBadge, styles.pillAccent]}>
-                          <Text style={styles.pillTextAccent}>
-                            {t("panel.commanderBadge")}
-                          </Text>
-                        </View>
-                      ) : item.roleId ? (
-                        <View style={[styles.pillBadge, styles.pillEnabled]}>
-                          <Text style={styles.pillTextSuccess}>
-                            {item.roleId}
-                          </Text>
-                        </View>
-                      ) : (
-                        <View style={[styles.pillBadge, styles.pillDisabled]}>
-                          <Text style={styles.pillTextMuted}>
-                            {t("panel.subagentBadge")}
-                          </Text>
-                        </View>
-                      )}
-
-                      {showUpdateInPlace ? (
-                        <View style={[styles.pillBadge, styles.pillWarning]}>
-                          <Text style={styles.pillTextWarning}>
-                            {t("panel.syncUpdateInPlaceBadge")}
-                          </Text>
-                        </View>
-                      ) : showReplaceProvider ? (
-                        <View style={[styles.pillBadge, styles.pillWarning]}>
-                          <Text style={styles.pillTextWarning}>
-                            {t("panel.syncReplaceProviderBadge")}
-                          </Text>
-                        </View>
-                      ) : null}
-
-                      {item.background ? (
-                        <View style={[styles.pillBadge, styles.pillDisabled]}>
-                          <Text style={styles.pillTextMuted}>
-                            {t("panel.backgroundBadge")}
-                          </Text>
-                        </View>
-                      ) : null}
-                    </View>
-
-                    {navigation?.openAgent ? (
-                      <Pressable
-                        accessibilityRole="button"
-                        onPress={() =>
-                          navigation.openAgent({ agentId: item.agentId })
-                        }
-                        style={styles.btn}
-                      >
-                        <Icon
-                          name="ExternalLink"
-                          size={13}
-                          color={theme.colors.foreground}
-                        />
-                        <Text style={styles.btnText}>
-                          {t("panel.openAgentAction")}
+                <View
+                  key={`role-group:${entry.roleId}`}
+                  style={styles.roleGroupBox}
+                >
+                  <View style={styles.roleGroupHeader}>
+                    <View style={styles.roleGroupTitleRow}>
+                      {roleDisplayName ? (
+                        <Text style={styles.roleGroupTitle}>
+                          {roleDisplayName}
                         </Text>
-                      </Pressable>
-                    ) : null}
+                      ) : null}
+                      <View style={[styles.pillBadge, styles.pillEnabled]}>
+                        <Text style={styles.pillTextSuccess}>
+                          {entry.roleId}
+                        </Text>
+                      </View>
+                      <View style={[styles.pillBadge, styles.pillParallel]}>
+                        <Text style={styles.pillTextParallel}>
+                          ×{entry.agents.length}
+                        </Text>
+                      </View>
+                    </View>
+                    <Text
+                      style={
+                        entry.runningCount > 0
+                          ? styles.roleGroupMetaAccent
+                          : styles.mutedText
+                      }
+                    >
+                      {t("panel.roleGroupSlots", {
+                        running: entry.runningCount,
+                        idle: entry.idleCount,
+                      })}
+                    </Text>
                   </View>
-
-                  <Text style={styles.mutedText}>
-                    {t(getStatusLabelKey(item.status))} · {providerLabel}
-                    {item.thinkingOptionId
-                      ? ` · ${localizeThinkingLabel(item.thinkingOptionId, item.thinkingOptionId, locale)}`
-                      : ""}
-                    {item.modeId
-                      ? ` · ${localizeModeLabel(item.modeId, item.modeId, locale)}`
-                      : ""}
-                  </Text>
-
-                  {showUpdateInPlace ? (
-                    <Text style={styles.warningText}>
-                      {item.targetProviderModel
-                        ? t("panel.syncUpdateInPlaceHint", {
-                            target: item.targetProviderModel,
-                          })
-                        : (item.syncReason ?? "")}
-                    </Text>
-                  ) : showReplaceProvider ? (
-                    <Text style={styles.warningText}>
-                      {item.targetProviderModel
-                        ? t("panel.syncReplaceProviderHint", {
-                            target: item.targetProviderModel,
-                          })
-                        : (item.syncReason ?? "")}
-                    </Text>
-                  ) : null}
+                  <View style={styles.listGap}>
+                    {entry.agents.map(renderAgentCard)}
+                  </View>
                 </View>
               );
             })}

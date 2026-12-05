@@ -17,10 +17,15 @@ import type {
   RosterSnapshotMember,
   RosterTimelineItemData,
 } from "../shared/roster-timeline.ts";
-import { formatProviderModel } from "../shared/settings.ts";
+import {
+  formatProviderModel,
+  getMemberMaxConcurrency,
+} from "../shared/settings.ts";
 import { messages } from "./messages.ts";
 import {
+  getParallelBadgePalette,
   getPoolBadgePalette,
+  getWorktreeBadgePalette,
   ModelPoolPillsList,
 } from "./model-spec-pills.tsx";
 import {
@@ -36,6 +41,7 @@ import {
   shouldAutoFetchRosterDetail,
   toSafeIsoTimestamp,
 } from "./roster-timeline-model.ts";
+import { formatWorktreeShortPath } from "./team-state.ts";
 
 type NullableError = string | null;
 
@@ -173,11 +179,28 @@ export function TeamRosterTimelineCard({
   const headerSummaryText = useMemo(() => {
     if (headerState.kind === "snapshot") {
       if (headerState.pendingSyncCount > 0) {
+        if (headerState.runningAgentCount > 0) {
+          return t("rosterTimeline.snapshotSummaryRunningWithDrift", {
+            preset: headerState.presetName,
+            enabled: headerState.enabledCount,
+            agents: headerState.liveAgentCount,
+            running: headerState.runningAgentCount,
+            pending: headerState.pendingSyncCount,
+          });
+        }
         return t("rosterTimeline.snapshotSummaryWithDrift", {
           preset: headerState.presetName,
           enabled: headerState.enabledCount,
           agents: headerState.liveAgentCount,
           pending: headerState.pendingSyncCount,
+        });
+      }
+      if (headerState.runningAgentCount > 0) {
+        return t("rosterTimeline.snapshotSummaryRunning", {
+          preset: headerState.presetName,
+          enabled: headerState.enabledCount,
+          agents: headerState.liveAgentCount,
+          running: headerState.runningAgentCount,
         });
       }
       return t("rosterTimeline.snapshotSummary", {
@@ -463,6 +486,18 @@ export function TeamRosterTimelineCard({
     [theme.colors.surface0, theme.colors.foreground],
   );
 
+  const parallelBadgePalette = useMemo(
+    () =>
+      getParallelBadgePalette(theme.colors.surface0, theme.colors.foreground),
+    [theme.colors.surface0, theme.colors.foreground],
+  );
+
+  const worktreeBadgePalette = useMemo(
+    () =>
+      getWorktreeBadgePalette(theme.colors.surface0, theme.colors.foreground),
+    [theme.colors.surface0, theme.colors.foreground],
+  );
+
   const renderPill = (
     label: string,
     color: string,
@@ -486,6 +521,19 @@ export function TeamRosterTimelineCard({
     const poolSpecs = getRosterMemberPoolSpecs(member);
     const isFallback =
       member.status === "fallback-host" || member.status === "fallback-caller";
+    const maxConcurrency = getMemberMaxConcurrency({
+      maxConcurrency: member.maxConcurrency,
+    });
+    const runningCount = member.runningCount ?? 0;
+    const idleCount = member.idleCount ?? 0;
+    const showSlotSummary =
+      maxConcurrency >= 2 || runningCount > 0 || idleCount > 0;
+    const slotColor =
+      runningCount >= maxConcurrency
+        ? theme.colors.statusWarning
+        : runningCount > 0
+          ? theme.colors.accent
+          : theme.colors.foregroundMuted;
 
     return (
       <View key={member.roleId} style={styles.itemCard}>
@@ -507,6 +555,24 @@ export function TeamRosterTimelineCard({
                 poolBadgePalette.text,
                 poolBadgePalette.bg,
                 poolBadgePalette.border,
+              )
+            : null}
+          {maxConcurrency >= 2
+            ? renderPill(
+                t("rosterTimeline.parallelBadge", { count: maxConcurrency }),
+                parallelBadgePalette.text,
+                parallelBadgePalette.bg,
+                parallelBadgePalette.border,
+              )
+            : null}
+          {showSlotSummary
+            ? renderPill(
+                t("rosterTimeline.slotSummaryBadge", {
+                  running: runningCount,
+                  max: maxConcurrency,
+                  idle: idleCount,
+                }),
+                slotColor,
               )
             : null}
           {member.status === "auto-matched"
@@ -774,6 +840,14 @@ export function TeamRosterTimelineCard({
                         const showSyncDetail =
                           isPendingSyncStatus(agent.syncStatus) &&
                           Boolean(agent.targetProviderModel || agent.syncReason);
+                        const isExternalWorktree =
+                          agent.isExternalWorktree === true;
+                        const worktreePath = isExternalWorktree
+                          ? formatWorktreeShortPath(
+                              agent.cwd,
+                              agent.agentWorkspaceId,
+                            )
+                          : null;
 
                         return (
                           <View key={agent.agentId} style={styles.itemCard}>
@@ -791,6 +865,14 @@ export function TeamRosterTimelineCard({
                               <Text style={styles.itemName}>
                                 {agent.title || agent.agentId}
                               </Text>
+                              {isExternalWorktree
+                                ? renderPill(
+                                    t("rosterTimeline.worktreeBadge"),
+                                    worktreeBadgePalette.text,
+                                    worktreeBadgePalette.bg,
+                                    worktreeBadgePalette.border,
+                                  )
+                                : null}
                               {agent.syncStatus
                                 ? renderPill(
                                     t(getSyncBadgeLabelKey(agent.syncStatus)),
@@ -802,6 +884,20 @@ export function TeamRosterTimelineCard({
                               {t(getAgentStatusLabelKey(agent.status))} ·{" "}
                               {providerLabel}
                             </Text>
+                            {worktreePath ? (
+                              <Text
+                                style={[
+                                  styles.mutedText,
+                                  { color: worktreeBadgePalette.text },
+                                ]}
+                                numberOfLines={1}
+                                ellipsizeMode="middle"
+                              >
+                                {t("rosterTimeline.worktreePathLabel", {
+                                  path: worktreePath,
+                                })}
+                              </Text>
+                            ) : null}
                             {showSyncDetail ? (
                               <Text style={[styles.warningText, { color: syncColor }]}>
                                 {agent.targetProviderModel

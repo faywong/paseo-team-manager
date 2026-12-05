@@ -51,7 +51,7 @@ export function isSubagentLabels(labels: AgentContext["labels"]): boolean {
 }
 
 export function extractRoleIdFromTitle(title: string | null | undefined): string | null {
-  return title?.match(/^\s*\[([a-z0-9][a-z0-9_-]*)\]/i)?.[1].toLowerCase() ?? null;
+  return title?.match(/^\s*\[([a-z0-9][a-z0-9_-]*)(?:[\s#/|:][^\]]*)?\]/i)?.[1].toLowerCase() ?? null;
 }
 
 export function resolveSubagentRoleId({

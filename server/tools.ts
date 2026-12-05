@@ -1,6 +1,6 @@
 import { defineAgentTool } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import type { ClearSessionOverridesInput, ClearSessionOverridesOutput, ProviderCatalogEntry, WorkspaceTeamAgent } from "../shared/contracts.ts";
+import type { ClearSessionOverridesInput, ClearSessionOverridesOutput, ProviderCatalogEntry, WorkspaceTeamAgent, WorkspaceTeamAgentSchema } from "../shared/contracts.ts";
 import { getCatalogControlDefaults, resolvePresetMembers, resolveTeamMember, summarizeResolvedMember, type ResolvedTeamMember } from "../shared/catalog-defaults.ts";
 import { isSubagentLabels, normalizeDirectoryPath, resolveEffectiveTeamConfig, resolveSubagentRoleId } from "../shared/policy.ts";
 import { buildMemberCreateAgentParams, formatModelPoolCandidates, type DriftedSubagentPromptItem } from "../shared/prompt-builder.ts";
@@ -21,6 +21,10 @@ const activeAgentStatuses: HostAgent["status"][] = ["initializing", "idle", "run
 
 export function isActiveCommander(agent: PaseoAgent): boolean {
   return !agent.background && !agent.archivedAt && !isSubagentLabels(agent.labels) && activeAgentStatuses.includes(agent.status);
+}
+
+export function isBusyAgentStatus(status: string): boolean {
+  return status === "running" || status === "initializing";
 }
 
 async function listAgents(
@@ -62,7 +66,14 @@ export function listWorkspaceAgents(
     : Boolean(directory && normalizeDirectoryPath(agent.cwd, homeDir) === directory), signal);
 }
 
-export function toWorkspaceTeamAgent(agent: PaseoAgent): WorkspaceTeamAgent {
+export function listCommanderActiveChildren(paseo: PaseoApi, commanderId: string, signal?: AbortSignal): Promise<PaseoAgent[]> {
+  return listAgents(paseo, {
+    includeBackground: false,
+    filter: { labels: { [PARENT_AGENT_ID_LABEL]: commanderId }, statuses: activeAgentStatuses },
+  }, (agent) => agent.labels?.[PARENT_AGENT_ID_LABEL]?.trim() === commanderId && activeAgentStatuses.includes(agent.status), signal);
+}
+
+export function toWorkspaceTeamAgent(agent: PaseoAgent, panelWorkspaceId?: string | null): z.output<typeof WorkspaceTeamAgentSchema> {
   const isSubagent = isSubagentLabels(agent.labels);
   const background = agent.background === true;
   const metadataPreset = agent.metadata?.[METADATA_KEYS.presetId];
@@ -80,6 +91,9 @@ export function toWorkspaceTeamAgent(agent: PaseoAgent): WorkspaceTeamAgent {
     modeId: agent.currentModeId,
     thinkingOptionId: agent.thinkingOptionId ?? agent.effectiveThinkingOptionId ?? null,
     status: agent.status,
+    agentWorkspaceId: agent.workspaceId ?? null,
+    cwd: agent.cwd || null,
+    isExternalWorktree: Boolean(panelWorkspaceId && agent.workspaceId && agent.workspaceId !== panelWorkspaceId),
     isCommander: !background && !isSubagent,
     background,
     updatedAt: agent.updatedAt,
@@ -111,25 +125,27 @@ async function listTeamAgents(
   commanderId: string,
   resolved: readonly ResolvedTeamMember[],
   presetId: string,
-  { enabled, affectedRoles, signal, catalogProviders }: {
+  { enabled, affectedRoles, signal, catalogProviders, panelWorkspaceId }: {
     enabled: boolean;
     affectedRoles?: ReadonlySet<string>;
     signal?: AbortSignal;
     catalogProviders: readonly ProviderCatalogEntry[];
+    panelWorkspaceId?: string | null;
   },
 ) {
   try {
-    const agents = await listAgents(paseo, {
-      includeBackground: false,
-      filter: { labels: { [PARENT_AGENT_ID_LABEL]: commanderId }, statuses: activeAgentStatuses },
-    }, (agent) => agent.labels?.[PARENT_AGENT_ID_LABEL]?.trim() === commanderId && activeAgentStatuses.includes(agent.status), signal);
+    const agents = await listCommanderActiveChildren(paseo, commanderId, signal);
     return {
       agents: agents.flatMap((agent) => {
-        const view = toWorkspaceTeamAgent(agent);
-        if (!view.roleId) return [];
+        const view = toWorkspaceTeamAgent(agent, panelWorkspaceId);
+        const { roleId } = view;
+        if (!roleId) return [];
         const plan = enabled ? planWorkspaceAgentSync(agent, view, commanderId, resolved, presetId, catalogProviders) : null;
-        if (affectedRoles && (!plan || !affectedRoles.has(view.roleId))) return [];
-        return [{ ...view, ...plan }];
+        if (affectedRoles && (!plan || !affectedRoles.has(roleId))) return [];
+        if (plan && isBusyAgentStatus(view.status)) {
+          return [{ ...view, ...plan, roleId, updateAgentParams: null, createAgentParams: null }];
+        }
+        return [{ ...view, ...plan, roleId }];
       }),
       agentListError: null,
     };
@@ -158,6 +174,7 @@ export async function listCommanderDriftedSubagents(
       }, timeoutMs);
     });
     const drifted = listing.then(({ agents }) => agents.flatMap((agent): DriftedSubagentPromptItem[] => {
+      if (isBusyAgentStatus(agent.status)) return [];
       if (agent.syncStatus !== "update-in-place" && agent.syncStatus !== "replace-provider") return [];
       const { agentId, roleId, title, provider, model, syncStatus, syncReason, targetProviderModel, updateAgentParams, createAgentParams } = agent;
       return [{
@@ -174,17 +191,30 @@ export async function listCommanderDriftedSubagents(
 type TeamAgentListing = Awaited<ReturnType<typeof listTeamAgents>>;
 
 function formatTeamAgents({ agents, agentListError }: TeamAgentListing): string[] {
-  if (agentListError !== null) return [`读取子智能体列表失败（${agentListError}）。`];
+  if (agentListError !== null) return [`读取子智能体列表失败（${agentListError}）。请重新查询，核实容量和同步状态后再派发。`];
   if (agents.length === 0) return ["当前没有匹配的存活团队子智能体。"];
-  return agents.map((agent) => {
-    const { agentId, roleId, title, provider, model, status, syncStatus, syncReason, targetProviderModel, updateAgentParams, createAgentParams } = agent;
+  const lines = agents.map((agent) => {
+    const { agentId, roleId, title, provider, model, status, syncStatus, syncReason, targetProviderModel,
+      updateAgentParams, createAgentParams, isExternalWorktree, cwd, agentWorkspaceId } = agent;
+    const deferred = isBusyAgentStatus(status) && (syncStatus === "update-in-place" || syncStatus === "replace-provider");
     return [
-      `- \`${agentId}\` · \`${roleId}\` · ${title ?? agentId} · ${status} · 当前 \`${formatProviderModel(provider, model ?? "")}\``,
-      ...(syncStatus ? [`  同步 \`${syncStatus}\`${targetProviderModel ? ` · 目标 \`${targetProviderModel}\`` : ""}${syncReason ? ` · ${syncReason}` : ""}`] : []),
+      `- \`${agentId}\` · \`${roleId}\` · ${title ?? agentId} · ${status} · 当前 \`${formatProviderModel(provider, model ?? "")}\`${isExternalWorktree ? ` · worktree \`${cwd ?? agentWorkspaceId}\`` : ""}`,
+      ...(syncStatus ? [`  同步 \`${syncStatus}\`${targetProviderModel ? ` · 目标 \`${targetProviderModel}\`` : ""}` +
+        (deferred ? " · 运行中（待本轮完成后再同步，切勿中途变更）" : syncReason ? ` · ${syncReason}` : "")] : []),
       ...(updateAgentParams ? [`  \`update_agent\` 参数 \`${JSON.stringify(updateAgentParams)}\``] : []),
       ...(createAgentParams ? [`  \`create_agent\` 参数 \`${JSON.stringify(createAgentParams)}\``] : []),
     ].join("\n");
   });
+  const drifted = agents.filter(({ syncStatus }) => syncStatus === "update-in-place" || syncStatus === "replace-provider");
+  if (drifted.length) {
+    lines.push("");
+    if (drifted.some(({ status }) => status === "idle")) lines.push("空闲漂移实例可在下次派发前按计划同步或复用匹配会话。");
+    if (drifted.some(({ status }) => isBusyAgentStatus(status))) lines.push("运行中漂移实例待本轮完成后再同步。");
+    if (drifted.some(({ syncStatus }) => syncStatus === "replace-provider")) {
+      lines.push("仅按实际任务需求新建替代会话，勿 1:1 克隆多个旧会话。");
+    }
+  }
+  return lines;
 }
 
 async function buildRosterResult(
@@ -193,28 +223,44 @@ async function buildRosterResult(
   settings: TeamSettingsValues,
   homeDir: string,
   catalogProviders: readonly ProviderCatalogEntry[],
+  signal?: AbortSignal,
 ) {
   const { workspaceId, cwd, provider, metadata, labels } = agent;
   const { preset, presetId, enabled, source, excludedByDirectory, sessionMemberOverrides } = resolveEffectiveTeamConfig({
     settings, workspaceId, cwd, metadata, labels, homeDir,
   });
   const { resolved } = resolvePresetMembers(preset, catalogProviders, provider);
-  const members = resolved.map((item) => ({
-    ...summarizeResolvedMember(item, Object.hasOwn(sessionMemberOverrides, item.member.roleId.toLowerCase())),
-    name: item.member.name,
-    enabled: item.member.enabled,
-    responsibilities: item.member.responsibilities,
-    createAgentParams: buildMemberCreateAgentParams(item.member, presetId, item.status),
-  }));
-  const listing = await listTeamAgents(paseo, agent.id, resolved, presetId, { enabled, catalogProviders });
+  const listing = await listTeamAgents(paseo, agent.id, resolved, presetId, { enabled, catalogProviders, panelWorkspaceId: workspaceId, signal });
+  const countsByRole = new Map<string, { runningCount: number; idleCount: number }>();
+  for (const { roleId, status } of listing.agents) {
+    const counts = countsByRole.get(roleId) ?? { runningCount: 0, idleCount: 0 };
+    if (isBusyAgentStatus(status)) counts.runningCount++;
+    if (status === "idle") counts.idleCount++;
+    countsByRole.set(roleId, counts);
+  }
+  const members = resolved.map((item) => {
+    const roleId = item.member.roleId.toLowerCase();
+    const summary = summarizeResolvedMember(item, Object.hasOwn(sessionMemberOverrides, roleId));
+    const { runningCount, idleCount } = countsByRole.get(roleId) ?? { runningCount: 0, idleCount: 0 };
+    return {
+      ...summary,
+      runningCount, idleCount, availableSlots: Math.max(0, summary.maxConcurrency - runningCount),
+      name: item.member.name,
+      enabled: item.member.enabled,
+      responsibilities: item.member.responsibilities,
+      createAgentParams: buildMemberCreateAgentParams(item.member, presetId, item.status),
+    };
+  });
   const text = [
     `## ${preset.name}（\`${presetId}\`）`,
     "",
     `团队模式 ${enabled ? "已开启" : "已关闭"}。`,
     "",
     "### 团队成员",
-    ...members.flatMap(({ name, roleId, enabled: memberEnabled, responsibilities, createAgentParams, status, fallbackReason, overriddenInSession, poolModels }) => [
+    ...members.flatMap(({ name, roleId, enabled: memberEnabled, responsibilities, createAgentParams, status, fallbackReason,
+      overriddenInSession, poolModels, maxConcurrency, runningCount, idleCount, availableSlots }) => [
       `- ${name}（\`${roleId}\`，${memberEnabled ? "常驻" : "按需"}，${status}）${overriddenInSession ? " · 当前会话覆盖" : ""}${responsibilities ? ` · ${responsibilities}` : ""}`,
+      `  并行上限 ${maxConcurrency} · 运行中 ${runningCount}/${maxConcurrency} · 空闲 ${idleCount} · 可新派 ${availableSlots}${availableSlots === 0 ? " · 已达并行上限，等完成回调后再派发" : ""}`,
       `  \`${JSON.stringify(createAgentParams)}\``,
       ...formatModelPoolCandidates(poolModels).map((line) => `  ${line}`),
       ...(fallbackReason ? [`  提示：${fallbackReason}`] : []),
@@ -222,9 +268,6 @@ async function buildRosterResult(
     "",
     "### 指挥所属团队子智能体",
     ...formatTeamAgents(listing),
-    ...(listing.agents.some(({ syncStatus }) => syncStatus === "update-in-place" || syncStatus === "replace-provider")
-      ? ["", "下次向上述角色派发任务前，请按当前同步计划更新或复用匹配会话，无需等待用户额外要求换模型。"]
-      : []),
   ].join("\n");
   const structuredContent = { workspaceId, cwd, enabled, source, excludedByDirectory, presetId, preset, members, resolvedMembers: members, sessionMemberOverrides, ...listing };
   const snapshot = RosterSnapshotSchema.parse({ ...structuredContent, presetName: preset.name, markdownText: text });
@@ -265,7 +308,7 @@ export function createRosterTool(
       const current = await Promise.resolve().then(() => paseo.agents.ref(agent.id).refresh()).then((result) => result?.agent).catch(() => undefined);
       const { text, structuredContent, snapshot } = await buildRosterResult(
         paseo, { ...agent, metadata: current ? current.metadata : agent.metadata, labels: current?.labels },
-        getSettings(), homeDir, catalogProviders,
+        getSettings(), homeDir, catalogProviders, signal,
       );
       if (!signal?.aborted) rosterHistory?.record(agent.id, { startedAtMs, completedAtMs: Date.now(), snapshot });
       return { text, structuredContent };
@@ -451,7 +494,9 @@ export function createUpdateMemberModelTool(
         ? await catalogCache.ensureFresh(paseo, { cwd: current.cwd }).catch(() => [])
         : outcome.providers;
       const { resolved } = resolvePresetMembers(preset, providers, current.provider);
-      const listing = await listTeamAgents(paseo, current.id, resolved, presetId, { enabled: true, affectedRoles, signal, catalogProviders: providers });
+      const listing = await listTeamAgents(paseo, current.id, resolved, presetId, {
+        enabled: true, affectedRoles, signal, catalogProviders: providers, panelWorkspaceId: current.workspaceId,
+      });
       return {
         text: [
           clearAll ? "已清除当前指挥会话的全部成员模型覆盖。" : clear ? `已清除 \`${roleId}\` 的会话覆盖。` : `已保存 \`${roleId}\` 的会话模型覆盖。`,

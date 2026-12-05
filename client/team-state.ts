@@ -7,11 +7,13 @@ import type {
   ProviderCatalogControl,
   ProviderCatalogEntry,
   ProviderCatalogModel,
+  WorkspaceTeamAgent,
 } from "../shared/contracts.ts";
 import { normalizeDirectoryPath } from "../shared/policy.ts";
 import {
   AUTO_PROVIDER,
   formatProviderModel,
+  getMemberMaxConcurrency,
   METADATA_KEYS,
   TeamMemberSchema,
   TeamPresetSchema,
@@ -276,6 +278,7 @@ export function duplicatePreset(
     name: `${source.name} (${copySuffix})`.slice(0, 80),
     members: source.members.map((member) => ({
       ...member,
+      maxConcurrency: getMemberMaxConcurrency(member),
       features: { ...member.features },
       additionalModels: (member.additionalModels ?? []).map(cloneModelSpec),
     })),
@@ -1005,11 +1008,15 @@ export function lockPresetMembersToHost(
       lockedCount += 1;
       return {
         ...item.member,
+        maxConcurrency: getMemberMaxConcurrency(item.configured),
         features: { ...item.member.features },
         additionalModels: item.member.additionalModels.map(cloneModelSpec),
       };
     }
-    return item.configured;
+    return {
+      ...item.configured,
+      maxConcurrency: getMemberMaxConcurrency(item.configured),
+    };
   });
   return {
     preset: { ...preset, members },
@@ -1022,6 +1029,7 @@ export function setAllPresetMembersAuto(preset: TeamPreset): TeamPreset {
     ...preset,
     members: preset.members.map((member) => ({
       ...member,
+      maxConcurrency: getMemberMaxConcurrency(member),
       provider: AUTO_PROVIDER,
       model: "",
       thinkingOptionId: "",
@@ -1042,6 +1050,7 @@ export function applyResolvedFallbackToMember(
       member.id === resolved.configured.id
         ? {
             ...resolved.member,
+            maxConcurrency: getMemberMaxConcurrency(member),
             features: { ...resolved.member.features },
             additionalModels: resolved.member.additionalModels.map(cloneModelSpec),
           }
@@ -1178,4 +1187,188 @@ export function updateWorkspaceOverride(
     ...settings,
     workspaceOverrides: nextOverrides,
   };
+}
+
+export interface RoleSlotCounts {
+  readonly runningCount: number;
+  readonly idleCount: number;
+  readonly totalActiveCount: number;
+}
+
+export type PanelAgentListEntry =
+  | { readonly kind: "agent"; readonly agent: WorkspaceTeamAgent }
+  | {
+      readonly kind: "role-group";
+      readonly roleId: Str;
+      readonly agents: readonly WorkspaceTeamAgent[];
+      readonly runningCount: number;
+      readonly idleCount: number;
+    };
+
+export function isBusyAgentStatus(status: Str): Bool {
+  return status === "running" || status === "initializing";
+}
+
+export function computeRoleSlotCounts(
+  agents: readonly WorkspaceTeamAgent[],
+  commanderId?: Str | null,
+): Record<Str, RoleSlotCounts> {
+  const targetCommander = commanderId?.trim() || null;
+  const counts: Record<
+    Str,
+    { runningCount: number; idleCount: number; totalActiveCount: number }
+  > = {};
+
+  for (const agent of agents) {
+    if (agent.isCommander || agent.background || agent.status === "closed") {
+      continue;
+    }
+    const roleKey = agent.roleId?.trim().toLowerCase();
+    if (!roleKey) continue;
+    if (
+      targetCommander !== null &&
+      agent.parentAgentId?.trim() !== targetCommander
+    ) {
+      continue;
+    }
+    const current = counts[roleKey] ?? {
+      runningCount: 0,
+      idleCount: 0,
+      totalActiveCount: 0,
+    };
+    current.totalActiveCount += 1;
+    if (isBusyAgentStatus(agent.status)) {
+      current.runningCount += 1;
+    } else if (agent.status === "idle") {
+      current.idleCount += 1;
+    }
+    counts[roleKey] = current;
+  }
+
+  return counts;
+}
+
+function getSubagentStatusRank(status: Str): number {
+  if (isBusyAgentStatus(status)) return 0;
+  if (status === "idle") return 1;
+  if (status === "error") return 2;
+  if (status === "closed") return 3;
+  return 2;
+}
+
+function compareSubagents(a: WorkspaceTeamAgent, b: WorkspaceTeamAgent): number {
+  const rankDiff =
+    getSubagentStatusRank(a.status) - getSubagentStatusRank(b.status);
+  if (rankDiff !== 0) return rankDiff;
+  const timeDiff = b.updatedAt.localeCompare(a.updatedAt);
+  if (timeDiff !== 0) return timeDiff;
+  return a.agentId.localeCompare(b.agentId);
+}
+
+function compareCommanders(a: WorkspaceTeamAgent, b: WorkspaceTeamAgent): number {
+  if (a.background !== b.background) return a.background ? 1 : -1;
+  const aClosed = a.status === "closed";
+  const bClosed = b.status === "closed";
+  if (aClosed !== bClosed) return aClosed ? 1 : -1;
+  const timeDiff = b.updatedAt.localeCompare(a.updatedAt);
+  if (timeDiff !== 0) return timeDiff;
+  return a.agentId.localeCompare(b.agentId);
+}
+
+export function groupPanelSubagents(
+  agents: readonly WorkspaceTeamAgent[],
+): PanelAgentListEntry[] {
+  const commanders: WorkspaceTeamAgent[] = [];
+  const roleBuckets = new Map<Str, WorkspaceTeamAgent[]>();
+  const flatSubagents: WorkspaceTeamAgent[] = [];
+
+  for (const agent of agents) {
+    if (agent.isCommander) {
+      commanders.push(agent);
+      continue;
+    }
+    const roleKey = agent.roleId?.trim().toLowerCase();
+    if (!agent.background && roleKey) {
+      const bucket = roleBuckets.get(roleKey);
+      if (bucket) {
+        bucket.push(agent);
+      } else {
+        roleBuckets.set(roleKey, [agent]);
+      }
+    } else {
+      flatSubagents.push(agent);
+    }
+  }
+
+  commanders.sort(compareCommanders);
+
+  const subagentEntries: Array<{
+    readonly entry: PanelAgentListEntry;
+    readonly lead: WorkspaceTeamAgent;
+  }> = [];
+
+  for (const [roleId, bucket] of roleBuckets.entries()) {
+    const sortedBucket = [...bucket].sort(compareSubagents);
+    if (sortedBucket.length >= 2) {
+      let runningCount = 0;
+      let idleCount = 0;
+      for (const item of sortedBucket) {
+        if (isBusyAgentStatus(item.status)) runningCount += 1;
+        else if (item.status === "idle") idleCount += 1;
+      }
+      subagentEntries.push({
+        entry: {
+          kind: "role-group",
+          roleId,
+          agents: sortedBucket,
+          runningCount,
+          idleCount,
+        },
+        lead: sortedBucket[0],
+      });
+    } else {
+      subagentEntries.push({
+        entry: { kind: "agent", agent: sortedBucket[0] },
+        lead: sortedBucket[0],
+      });
+    }
+  }
+
+  for (const agent of flatSubagents) {
+    subagentEntries.push({
+      entry: { kind: "agent", agent },
+      lead: agent,
+    });
+  }
+
+  subagentEntries.sort((a, b) => {
+    if (a.lead.background !== b.lead.background) {
+      return a.lead.background ? 1 : -1;
+    }
+    return compareSubagents(a.lead, b.lead);
+  });
+
+  return [
+    ...commanders.map(
+      (agent): PanelAgentListEntry => ({ kind: "agent", agent }),
+    ),
+    ...subagentEntries.map((item) => item.entry),
+  ];
+}
+
+export function formatWorktreeShortPath(
+  cwd: Str | null | undefined,
+  fallbackId?: Str | null,
+): Str | null {
+  const trimmedCwd = cwd?.trim() ?? "";
+  if (trimmedCwd) {
+    const normalized = trimmedCwd.replace(/\\/g, "/");
+    const stripped = normalized.replace(/\/+$/, "");
+    if (!stripped) return "/";
+    const segments = stripped.split("/").filter(Boolean);
+    const tail = segments[segments.length - 1];
+    if (tail) return tail;
+  }
+  const trimmedFallback = fallbackId?.trim() ?? "";
+  return trimmedFallback || null;
 }

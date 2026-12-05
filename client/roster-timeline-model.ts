@@ -13,7 +13,11 @@ import {
   type RosterTimelineItemData,
 } from "../shared/roster-timeline.ts";
 import { AUTO_PROVIDER, formatProviderModel } from "../shared/settings.ts";
-import { localizeModeLabel, localizeThinkingLabel } from "./team-state.ts";
+import {
+  isBusyAgentStatus,
+  localizeModeLabel,
+  localizeThinkingLabel,
+} from "./team-state.ts";
 
 export type ThemeColorToken = keyof PluginTheme["colors"];
 
@@ -27,6 +31,7 @@ export interface RosterSnapshotSummaryStats {
   readonly optionalCount: number;
   readonly totalMembers: number;
   readonly liveAgentCount: number;
+  readonly runningAgentCount: number;
   readonly pendingSyncCount: number;
 }
 
@@ -37,6 +42,7 @@ export type RosterCardHeaderState =
       readonly enabledCount: number;
       readonly totalMembers: number;
       readonly liveAgentCount: number;
+      readonly runningAgentCount: number;
       readonly pendingSyncCount: number;
     }
   | { readonly kind: "running" }
@@ -127,10 +133,14 @@ export function summarizeRosterSnapshot(
   }
 
   let liveAgentCount = 0;
+  let runningAgentCount = 0;
   let pendingSyncCount = 0;
   for (const agent of snapshot.agents) {
     if (agent.status === "closed") continue;
     liveAgentCount += 1;
+    if (isBusyAgentStatus(agent.status)) {
+      runningAgentCount += 1;
+    }
     if (isPendingSyncStatus(agent.syncStatus)) {
       pendingSyncCount += 1;
     }
@@ -141,6 +151,7 @@ export function summarizeRosterSnapshot(
     optionalCount,
     totalMembers: snapshot.members.length,
     liveAgentCount,
+    runningAgentCount,
     pendingSyncCount,
   };
 }
@@ -165,6 +176,7 @@ export function describeRosterCardHeaderState(input: {
       enabledCount: stats.enabledCount,
       totalMembers: stats.totalMembers,
       liveAgentCount: stats.liveAgentCount,
+      runningAgentCount: stats.runningAgentCount,
       pendingSyncCount: stats.pendingSyncCount,
     };
   }

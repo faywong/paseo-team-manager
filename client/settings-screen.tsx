@@ -36,6 +36,7 @@ import { buildCommanderPrompt } from "../shared/prompt-builder.ts";
 import {
   AUTO_PROVIDER,
   formatProviderModel,
+  getMemberMaxConcurrency,
   getMemberModelSpecs,
   teamSettings,
   type TeamMember,
@@ -45,6 +46,7 @@ import {
 import { MemberEditorModal } from "./member-editor-modal.tsx";
 import { messages } from "./messages.ts";
 import {
+  getParallelBadgePalette,
   getPoolBadgePalette,
   ModelPoolPillsList,
 } from "./model-spec-pills.tsx";
@@ -107,6 +109,7 @@ function cloneSettingsValues(values: TeamSettingsValues): TeamSettingsValues {
       ...preset,
       members: preset.members.map((member) => ({
         ...member,
+        maxConcurrency: getMemberMaxConcurrency(member),
         features: { ...member.features },
         additionalModels: (member.additionalModels ?? []).map((spec) => ({
           ...spec,
@@ -922,6 +925,12 @@ function ReadyTeamSettingsContent({
     [theme.colors.surface0, theme.colors.foreground],
   );
 
+  const parallelBadgePalette = useMemo(
+    () =>
+      getParallelBadgePalette(theme.colors.surface0, theme.colors.foreground),
+    [theme.colors.surface0, theme.colors.foreground],
+  );
+
   const styles = useMemo(
     () =>
       StyleSheet.create({
@@ -1122,6 +1131,22 @@ function ReadyTeamSettingsContent({
           fontSize: 11.5,
           fontWeight: "600",
         },
+        parallelBadge: {
+          backgroundColor: parallelBadgePalette.bg,
+          borderColor: parallelBadgePalette.border,
+          borderWidth: 1,
+          borderRadius: 999,
+          paddingHorizontal: 10,
+          paddingVertical: 4,
+          alignSelf: "center",
+          alignItems: "center",
+          justifyContent: "center",
+        },
+        parallelBadgeText: {
+          color: parallelBadgePalette.text,
+          fontSize: 11.5,
+          fontWeight: "600",
+        },
         mutedBadge: {
           backgroundColor: theme.colors.surface2,
           borderColor: theme.colors.border,
@@ -1221,7 +1246,7 @@ function ReadyTeamSettingsContent({
           padding: layout.compact ? 10 : 12,
         },
       }),
-    [theme, layout.compact, poolBadgePalette],
+    [theme, layout.compact, poolBadgePalette, parallelBadgePalette],
   );
 
   const displayedPreview = previewText ?? localFallbackPreview;
@@ -1615,6 +1640,7 @@ function ReadyTeamSettingsContent({
                     : []
                   : configuredSpecs;
                 const poolCount = effectivePoolSpecs.length;
+                const maxConcurrency = getMemberMaxConcurrency(member);
                 const poolAvailability = isAuto
                   ? null
                   : inspectManualPoolAvailability(
@@ -1662,6 +1688,15 @@ function ReadyTeamSettingsContent({
                             <Text style={styles.poolBadgeText}>
                               {t("settings.members.poolCountBadge", {
                                 count: poolCount,
+                              })}
+                            </Text>
+                          </View>
+                        ) : null}
+                        {maxConcurrency >= 2 ? (
+                          <View style={styles.parallelBadge}>
+                            <Text style={styles.parallelBadgeText}>
+                              {t("settings.members.parallelBadge", {
+                                count: maxConcurrency,
                               })}
                             </Text>
                           </View>

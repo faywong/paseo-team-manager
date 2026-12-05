@@ -83,9 +83,9 @@
 - **职责**：统筹当前工作区项目；理解需求、调研范围、拆解模块、制定接口契约、派发任务给子智能体、验收测试与 diff、向用户汇报。
 - **红线（可配置）**：**指挥默认不直接修改项目业务代码**（允许只读检查、查看 diff/日志、跑只读诊断或验收命令），所有代码编写与修改交由对应小弟完成。
 - **协作约定**：
-  - 建小弟时必须传入 `labels: { "paseo-team-manager.role": "<roleId>" }`，方便插件识别角色与追踪状态。
-  - 派发前查询 `team_get_roster`。若本指挥已有同角色健康子智能体，先按同步计划处理配置差异，再用 `send_agent_prompt` 复用。
-  - 若任务并行且存在文件写冲突，可为子智能体规划清晰的文件边界或按需使用独立 worktree。
+  - 新建子智能体时用 `labels` 标明 `paseo-team-manager.role` 和 `paseo-team-manager.preset`。同角色并行实例用 `[<roleId>] #2 任务简述` 格式命名。
+  - 派发前用 `team_get_roster` 核对容量与同步计划，优先复用目标模型和工作区均匹配的空闲实例，同批每实例接一项任务。满额后等待完成回调再派下一批。
+  - 只读角色共享工作区。可写角色仅在可写文件白名单严格互斥且无构建、依赖、提交冲突时共享，子智能体禁止并发提交或安装依赖。文件重叠、构建测试锁冲突或多方案竞争时调用 `create_workspace(isolation: "worktree")`，完成后由指挥审查合入。
 
 ### 4.2 常驻角色（Core）
 
@@ -107,6 +107,8 @@
 
 预设用 `enabled` 区分常驻与按需角色。指挥按任务或用户要求调用按需角色。
 
+v0.5.0 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advisor`、`reviewer`、`qa`、`explorer` 顺序为 `2/2/2/2/1/3`。同模型并行使用同一首选模型，候选用于限流、不可用、深度推演或异构会诊。指挥提示词对 Astra、Fable 等高成本实例施加跨角色软限制，单指挥默认最多同时运行一个，Carbon × 2 和 Carbon + Astra 均允许。用户本轮明确点名时可以并行多个高成本实例，仍受各角色上限约束。
+
 ---
 
 ## 5. 插件架构设计
@@ -114,11 +116,12 @@
 ### 5.1 共享契约（`shared/`）
 
 - `shared/settings.ts`：
-  - 使用 `defineSettings`（`scope: "host"`, `version: 5`）和 Zod schema 定义持久化配置。
+  - 使用 `defineSettings`（`scope: "host"`, `version: 6`）和 Zod schema 定义持久化配置。
     - v1 先执行既有的高成本模型迁移，替换为 `auto/gpt-6.2-sol`。
-    - v2 → v3 在已保存的 `default-fullstack` 缺少 `advisor` 角色时补齐，优先插在 `frontend` 后，无 `frontend` 时追加到末尾。插入时分配未占用的稳定 ID。
+    - v2 → v3 在已保存的 `default-fullstack` 缺少 `advisor` 角色时补齐，优先插在 `frontend` 后，无 `frontend` 时追加到末尾。插入时分配未占用的稳定 ID，设 `maxConcurrency: 1`。
     - v3 → v4 只为缺少 `additionalModels` 的成员补 `[]`。单模型成员沿用 v3 指纹的序列化与哈希格式。
     - v4 → v5 保留预设内每个成员 ID 的首次出现，为后续冲突分配未占用的后缀。迁移幂等，模型配置指纹保持兼容。预设 schema 校验成员 ID 唯一性。
+    - v5 → v6 为存量缺省的 `maxConcurrency` 补 `1`，保留显式值。预设内 `roleId` 忽略大小写必须唯一。迁移保留首次出现的角色 ID，为其余重名角色分配未占用的后缀。`computeTeamSyncFingerprint` 包含并发上限，`computeMemberConfigFingerprint` 沿用 v0.4.2 的单模型及有序模型池指纹，会话模型覆盖继续有效。
     - `enabled`: 全局是否启用团队指挥模式（默认 `true`）
     - `autoApplyToNewTopLevelAgents`: 是否对新开的顶层会话自动注入（默认 `true`）
     - `excludedDirectories`: 排除目录列表（如 `~/Downloads` 默认可配置跳过，避免闲聊目录也被当成开发项目，默认可留空或提供快捷排除提示，按设置开关决定）
@@ -128,6 +131,7 @@
       - `commanderNoDirectEdit`: boolean（默认 `true`，指挥不直接改代码）
       - `commanderExtraInstructions`: string（自定义补充指挥规范）
       - `members` 每项以 `provider` 和 `model` 保存首选，以 `additionalModels` 保存最多五个有序候选。每项各自保存 `thinkingOptionId`、`modeId` 和 `features`。同一角色内提供方与模型的组合唯一，提供方大小写等价。`auto` 角色的手动候选数组为空。
+      - `maxConcurrency` 是成员的并行上限，取 1–6 的整数，schema 缺省为 1。`getMemberMaxConcurrency` 为尚未解析的成员补齐并规范化上限。
     - `workspaceOverrides`: `Record<string, { enabled?: boolean; presetId?: string }>`（按项目/工作区路径或 ID 覆盖默认行为）
     - 内置成员使用 `provider: "auto"` 和空模型字段。服务端解析提供方、模型、思考等级和特性。自动匹配和回退沿用 Paseo 默认权限。就绪的显式配置项可以使用该提供方支持的已选模式。
   - 常量定义：
@@ -142,10 +146,11 @@
 - `shared/contracts.ts`：
   - 插件 RPC 契约（`defineRpc`）：
     - `getProviderCatalogRpc`：读取当前 host 可用 providers / models / modes / features，供设置页下拉选择，避免手写 model ID。
-    - `getWorkspaceTeamStateRpc` 返回工作区有效预设。工作区面板按同工作区父指挥的有效配置计算子智能体偏移，恰有一个活跃顶层指挥时同时返回 `activeCommanderId` 和该会话的覆盖。
+    - `getWorkspaceTeamStateRpc` 返回工作区有效预设。若请求指定本工作区活跃指挥，合并该指挥在外部 worktree 的存活直属子智能体，否则合并本工作区全部活跃指挥的外部直属子智能体。按 agent ID 去重，按对应父指挥的有效配置计算偏移。无本地目标父指挥的外部会话排除在结果之外。工作区视图恰有一个活跃指挥时返回 `activeCommanderId` 和该会话的覆盖。
     - `clearSessionOverridesRpc`（`team.clear_session_overrides`）接收指挥 `agentId`，以 `roleId` 清除单角色，或以 `clearAll: true` 清除全部。返回 `ok`、最新生效的 `sessionMemberOverrides` 和可空 `error`。
     - `previewCommanderPromptRpc`：实时预览当前配置会注入给指挥的完整系统指令，方便用户调试。
     - `ResolvedModelSpec` 统一描述解析后的池成员。工作区状态、预览、实时名册和名册快照中的 `poolModels` 以当前首选为第一项。旧负载缺少该字段时解析为 `[]`。
+    - `ResolvedMemberSummarySchema` 增加 `maxConcurrency`。`WorkspaceTeamAgentSchema` 与 `RosterSnapshotAgentSchema` 增加 `agentWorkspaceId`、`cwd` 和 `isExternalWorktree`。后者按子会话实际工作区 ID 与指挥所在工作区 ID 的差异标记。
 - `shared/prompt-builder.ts`：
   - 纯函数，生成：
     - 指挥 `appendSystemPrompt` 包含工作纪律、常驻与按需角色。常驻成员以单行 JSON 给出 `provider`、`settings`、`labels` 和 `recommendedTitlePrefix`，共用任务参数说明和调度规则。
@@ -165,15 +170,16 @@
     - **若是子智能体**：根据角色标签或元数据追加专属指令。无本地使能且未显式关闭时，最多等待 500 毫秒读取父指挥并继承使能。预设依次取子标签、父指挥配置和子会话有效配置。子角色提示无需目录。
     - **若是顶层指挥**：全局 `enabled: false` 是硬总闸。全局开启时再按优先级计算生效状态（会话 `metadata["paseo-team-manager.enabled"]` > 工作区/目录覆盖 > 排除目录规则 > 全局 `autoApplyToNewTopLevelAgents`）。
       - 若生效，追加指挥团队编排 `appendSystemPrompt` 并挂载两个工具。
-        - `team_get_roster` 返回生效预设、成员创建参数、会话覆盖标记与当前指挥的存活子智能体，同样覆盖派往其他工作区或 worktree 的子智能体。
+        - `team_get_roster` 返回生效预设、成员创建参数、会话覆盖标记与当前指挥的存活子智能体，同样覆盖派往其他工作区或 worktree 的子智能体。容量按 canonical `roleId` 汇总，`runningCount` 包含 `running` 和 `initializing`，`idleCount` 仅包含 `idle`。`availableSlots = Math.max(0, maxConcurrency - runningCount)`，空闲异构模型实例也不占用并行槽位。
         - `team_update_member_model` 根据用户要求更新一个角色，或清除一个或全部角色的会话覆盖。覆盖保存到当前指挥的 metadata，重开会话后继续生效。全局预设和其他会话保留各自设置。
 - 面板清除 RPC 与 `team_update_member_model` 共用按指挥 ID 串行的元数据写入队列。每次写入读取最新元数据，工具在写入前检查取消状态。
 
 #### v0.3.0 子智能体同步
 
 - `in-sync` 表示现有会话与池内对应模型的思考等级及可比较的目标特性一致。
-- `update-in-place` 返回原生 `update_agent` 参数。指挥仅同步有差异的模型、思考等级和特性，保留会话上下文和当前权限模式。
-- `replace-provider` 返回原生 `create_agent` 参数。没有可复用的目标提供方会话时，指挥新建替代会话并交接摘要，保留旧会话。归档须经用户明确要求。
+- `update-in-place` 为可同步的实例返回原生 `update_agent` 参数。指挥仅同步有差异的模型、思考等级和特性，保留会话上下文和当前权限模式。
+- `replace-provider` 为可同步的实例返回原生 `create_agent` 参数。没有匹配会话可复用时，指挥只按实际任务需求新建替代会话、交接摘要并保留旧会话，避免逐个克隆。归档须经用户明确要求。
+- 两个团队工具均保留忙碌实例的偏移状态与目标，标明待本轮完成后再同步。`running` 和 `initializing` 的可执行更新及替代参数均为空。
 - `unresolved` 表示当前角色缺少可用目标，包括目录未就绪时的裸提供方。创建模板提示先通过 `list_providers` / `list_models` 选定模型。
 - 模型不在池内时，优先向同提供方的首个候选原地同步。跨提供方替代使用池首选，替代参数省略 `modeId`。
 
@@ -183,12 +189,13 @@
 
 - 新会话覆盖记录基础成员的模型配置指纹。设置页修改或恢复默认后，当前基础配置指纹与记录不符的覆盖从生效预设中剔除。v0.3.0 中没有指纹的旧覆盖继续有效，直到重置或重新写入。
 - 生效的会话覆盖把该角色锁定为单模型。清除覆盖后恢复完整模型池，候选配置与顺位参与有序模型池的指纹。
-- 指挥每次派发前通过 `team_get_roster` 获取修改后的设置和同步计划。指挥打开或恢复时，钩子以最多 1 秒的预算读取归属该指挥的存活子智能体，并把偏移计划写入当次打开的指令。查询期间若运行时配置再次变化，指挥使用实时名册重新取得计划。
+- 指挥每次派发前通过 `team_get_roster` 获取修改后的设置和同步计划。指挥打开或恢复时，钩子以最多 1 秒的预算读取其存活子智能体，只将非忙碌实例的偏移计划写入当次打开的指令。查询期间若运行时配置再次变化，指挥使用实时名册重新取得计划。
 - Paseo 0.17.1 的 `reload()` 能取消运行轮次。空闲检查和重载之间也可能开始新轮次。静默重载需要宿主提供原子的空闲检查与重载能力，现有会话通过每次派发前的实时查询获取更新。
 
 #### v0.3.4 名册调用时间线详情
 
 - 客户端通过 `addTimelineTransformer` 识别 `team_get_roster` 并生成版本为 `1` 的 `team-roster-call` 条目，再由 `addTimelineRenderer` 渲染可展开卡片。`shared/roster-timeline.ts` 统一解析提供方返回的结构化快照与 Markdown 文本。
+- v0.5.0 保持时间线版本 `1`。旧快照的 `maxConcurrency` 缺省为 `1`，`runningCount`、`idleCount`、`availableSlots` 缺省为 `0`，`agentWorkspaceId`、`cwd` 和 `isExternalWorktree` 缺省为 `null`、`null` 和 `false`。实时快照写入实际统计值与位置。
 - 工具记录调用起止时间与快照。`team.roster_call_detail` 按会话及时间匹配历史记录。每条快照只能绑定一个调用 ID。无可靠匹配时刷新当前会话，返回标记为 `live-fallback` 的实时快照。
 - 历史为有界内存缓存，最多保留 100 个会话，每个会话最多 20 条快照与 50 个调用绑定，按最近使用淘汰。插件清理时释放缓存，无额外磁盘持久化。
 

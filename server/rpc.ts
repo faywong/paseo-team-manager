@@ -16,7 +16,7 @@ import type { ProviderCatalogCache } from "./provider-catalog-cache.ts";
 import type { RosterHistory } from "./roster-history.ts";
 import type { createSettingsCache } from "./settings-cache.ts";
 import {
-  clearCommanderSessionOverrides, isActiveCommander, listWorkspaceAgents, planWorkspaceAgentSync,
+  clearCommanderSessionOverrides, isActiveCommander, listCommanderActiveChildren, listWorkspaceAgents, planWorkspaceAgentSync,
   resolveAgentLiveRosterSnapshot, toWorkspaceTeamAgent,
 } from "./tools.ts";
 import type { HostPaseoApi, HostProviderControlsInput } from "./paseo-types.ts";
@@ -109,14 +109,25 @@ export async function handleWorkspaceTeamState(
     ...scope, cwd: directory, metadata: agent?.metadata, labels: agent?.labels,
   });
   const { preset, presetId, enabled } = effective;
-  const views = agents.map(toWorkspaceTeamAgent);
-  const commanders = !agentId ? agents.filter(isActiveCommander) : [];
+  const selectedCommander = agent && isActiveCommander(agent) ? agent : undefined;
+  const commanders = selectedCommander ? [] : agents.filter(isActiveCommander);
+  const childLists = await Promise.all((selectedCommander ? [selectedCommander] : commanders)
+    .map(({ id }) => listCommanderActiveChildren(paseo, id).catch(() => [])));
+  const visibleAgents = new Map(agents.map((item) => [item.id, item]));
+  for (const children of childLists) {
+    for (const child of children) {
+      if (child.workspaceId && child.workspaceId !== workspaceId && !visibleAgents.has(child.id)) {
+        visibleAgents.set(child.id, child);
+      }
+    }
+  }
+  const views = [...visibleAgents.values()].map((item) => ({ item, view: toWorkspaceTeamAgent(item, workspaceId) }));
   const contexts = commanders.map((commander) => ({
     commander,
     effective: resolveEffectiveTeamConfig({ ...commander, ...scope }),
   }));
-  const activeCommander = contexts.length === 1 ? contexts[0] : undefined;
-  const parentIds = new Set(views.map(({ parentAgentId }) => parentAgentId));
+  const activeCommander = !agentId && contexts.length === 1 ? contexts[0] : undefined;
+  const parentIds = new Set(views.map(({ view }) => view.parentAgentId));
   const [catalogProviders, parentPlans] = await Promise.all([
     getProviders(directory),
     Promise.all(contexts.filter(({ commander, effective }) => effective.enabled && parentIds.has(commander.id))
@@ -128,8 +139,8 @@ export async function handleWorkspaceTeamState(
   ]);
   const { resolved } = resolvePresetMembers(preset, catalogProviders, agent?.provider ?? null);
   const plansByCommander = new Map(parentPlans);
-  if (enabled && agent && isActiveCommander(agent)) {
-    plansByCommander.set(agent.id, { resolved, presetId, providers: catalogProviders });
+  if (enabled && selectedCommander) {
+    plansByCommander.set(selectedCommander.id, { resolved, presetId, providers: catalogProviders });
   }
   return {
     workspaceId,
@@ -143,11 +154,11 @@ export async function handleWorkspaceTeamState(
     ...(!agentId ? { activeCommanderId: activeCommander?.commander.id ?? null } : {}),
     sessionMemberOverrides: activeCommander?.effective.sessionMemberOverrides ?? effective.sessionMemberOverrides,
     resolvedMembers: resolved.map((item) => summarizeResolvedMember(item, Object.hasOwn(effective.sessionMemberOverrides, item.member.roleId.toLowerCase()))),
-    agents: views.map((view, index) => {
+    agents: views.map(({ item, view }) => {
       const parentId = view.parentAgentId;
       const parentPlan = parentId ? plansByCommander.get(parentId) : undefined;
       const plan = parentId && parentPlan
-        ? planWorkspaceAgentSync(agents[index], view, parentId, parentPlan.resolved, parentPlan.presetId, parentPlan.providers)
+        ? planWorkspaceAgentSync(item, view, parentId, parentPlan.resolved, parentPlan.presetId, parentPlan.providers)
         : null;
       if (!plan) return view;
       const { syncStatus, syncReason, targetProviderModel } = plan;

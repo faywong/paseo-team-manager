@@ -197,7 +197,7 @@ test("session overrides inherit defaults from the exact provider/model pair", ()
 test("the host setting defines the full default team and independent snapshots", () => {
   assert.equal(teamSettings.id, "team");
   assert.equal(teamSettings.scope, "host");
-  assert.equal(teamSettings.version, 5);
+  assert.equal(teamSettings.version, 6);
   assert.equal(teamSettings.migrate, migrateTeamSettings);
   assert.deepEqual(parseTeamSettings({}), DEFAULT_TEAM_SETTINGS);
   const { defaultPresetId, presets: [preset], ...settings } = DEFAULT_TEAM_SETTINGS;
@@ -258,7 +258,9 @@ test("settings migration replaces legacy high-cost models while preserving custo
   assert.equal((legacy.presets[0].members[0] as { model: string }).model, "auto/gpt-6.2-AsTrA");
   assert.deepEqual(teamSettings.migrate!(legacy, 2), {
     ...legacy,
-    presets: legacy.presets.map((preset) => ({ ...preset, members: preset.members.map((member) => ({ ...member, additionalModels: [] })) })),
+    presets: legacy.presets.map((preset) => ({
+      ...preset, members: preset.members.map((member) => ({ ...member, additionalModels: [], maxConcurrency: 1 })),
+    })),
   });
 });
 
@@ -287,7 +289,7 @@ test("v3 migration adds only missing arrays and preserves explicitly saved setti
 
 test("v2 settings add the advisor after frontend and preserve all existing configuration", () => {
   const [preset] = createDefaultPresets();
-  const advisor = preset.members[2];
+  const advisor = { ...preset.members[2], maxConcurrency: 1 };
   const backend = { ...preset.members[0], provider: "codex", model: "gpt-5.4", modeId: "plan", features: { trace: true } };
   const { members: [, frontend, , reviewer] } = preset;
   const savedPreset = { ...preset, name: "My full-stack team", customField: "keep", members: [backend, frontend, reviewer] };
@@ -309,7 +311,7 @@ test("v2 settings keep an existing customized advisor and append when frontend i
   assert.deepEqual(migrateTeamSettings(customized, 2), customized);
   const withoutFrontend = { ...preset, members: [backend] };
   assert.deepEqual(migrateTeamSettings({ presets: [withoutFrontend] }, 2), {
-    presets: [{ ...withoutFrontend, members: [backend, advisor] }],
+    presets: [{ ...withoutFrontend, members: [backend, { ...advisor, maxConcurrency: 1 }] }],
   });
 });
 
@@ -321,7 +323,7 @@ test("v2 advisor insertion chooses a stable ID without claiming existing member 
   const saved = { ...preset, members: [frontend, architect, other] };
   const original = { presets: [saved] };
   const migrated = migrateTeamSettings(original, 2);
-  assert.deepEqual(parseTeamSettings(migrated).presets[0].members, [frontend, { ...advisor, id: "advisor-3" }, architect, other]);
+  assert.deepEqual(parseTeamSettings(migrated).presets[0].members, [frontend, { ...advisor, id: "advisor-3", maxConcurrency: 1 }, architect, other]);
   assert.deepEqual(saved.members, [frontend, architect, other]);
   assert.strictEqual(migrateTeamSettings(migrated, 2), migrated);
 });
@@ -364,7 +366,7 @@ test("v1 settings migrate legacy models before adding the advisor without mutati
   const snapshot = structuredClone(legacy);
   assert.deepEqual(migrateTeamSettings(legacy, 1), {
     presets: [{ ...savedPreset, members: [
-      { ...oldBackend, model: "auto/gpt-6.2-sol" }, frontend, advisor, { ...oldReviewer, model: "auto/gpt-6.2-sol" },
+      { ...oldBackend, model: "auto/gpt-6.2-sol" }, frontend, { ...advisor, maxConcurrency: 1 }, { ...oldReviewer, model: "auto/gpt-6.2-sol" },
     ] }],
   });
   assert.deepEqual(legacy, snapshot);
@@ -374,7 +376,7 @@ test("settings validate required fields, role IDs, feature values and preset pre
   const member = { id: " custom ", roleId: " Api-v2 ", name: " API ", provider: " codex ", model: " model " };
   assert.deepEqual(TeamMemberSchema.parse(member), {
     id: "custom", roleId: "Api-v2", name: "API", provider: "codex", model: "model", enabled: true,
-    thinkingOptionId: "", modeId: "", features: {}, additionalModels: [], responsibilities: "", rolePrompt: "",
+    thinkingOptionId: "", modeId: "", features: {}, additionalModels: [], maxConcurrency: 1, responsibilities: "", rolePrompt: "",
   });
   assert.equal(TeamMemberSchema.safeParse({ ...member, roleId: "bad role" }).success, false);
   assert.equal(TeamMemberSchema.safeParse({ ...member, features: { bad: [] } }).success, false);

@@ -4,6 +4,7 @@ import { z } from "zod";
 export const PLUGIN_ID = "paseo-team-manager";
 export const SETTINGS_ID = "team";
 export const AUTO_PROVIDER = "auto";
+export const MAX_MEMBER_CONCURRENCY = 6;
 export const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
 export const METADATA_KEYS = {
   teamEnabled: "paseo-team-manager.enabled",
@@ -28,7 +29,8 @@ export const SessionMemberOverrideSchema = z.object({
   message: "Model is required when provider is not auto",
   path: ["model"],
 });
-const roleIdSchema = z.string().trim().min(1).max(48).regex(/^[a-z0-9][a-z0-9_-]*$/i);
+const maxRoleIdLength = 48;
+const roleIdSchema = z.string().trim().min(1).max(maxRoleIdLength).regex(/^[a-z0-9][a-z0-9_-]*$/i);
 export const SessionMemberOverridesMapSchema = z.record(roleIdSchema, SessionMemberOverrideSchema);
 
 export const MemberModelSpecSchema = z.object({
@@ -53,6 +55,7 @@ export const TeamMemberSchema = z.object({
   modeId: z.string().trim().max(64).default(""),
   features: z.record(z.string(), FeatureValueSchema).default({}),
   additionalModels: z.array(MemberModelSpecSchema).max(5).default([]),
+  maxConcurrency: z.number().int().min(1).max(MAX_MEMBER_CONCURRENCY).default(1),
   responsibilities: z.string().max(1000).default(""),
   rolePrompt: z.string().max(4000).default(""),
 }).refine((member) => member.provider.toLowerCase() === AUTO_PROVIDER || member.model.length > 0, {
@@ -80,9 +83,13 @@ export const TeamPresetSchema = z.object({
   members: z.array(TeamMemberSchema).default([]),
 }).superRefine(({ members }, ctx) => {
   const ids = new Set<string>();
-  for (const [index, { id }] of members.entries()) {
+  const roles = new Set<string>();
+  for (const [index, { id, roleId }] of members.entries()) {
     if (ids.has(id)) ctx.addIssue({ code: "custom", message: "Duplicate team member ID.", path: ["members", index, "id"] });
     ids.add(id);
+    const role = roleId.toLowerCase();
+    if (roles.has(role)) ctx.addIssue({ code: "custom", message: "Duplicate team member roleId.", path: ["members", index, "roleId"] });
+    roles.add(role);
   }
 });
 export const WorkspaceOverrideSchema = z.object({
@@ -106,9 +113,10 @@ export type SessionMemberOverridesMap = z.infer<typeof SessionMemberOverridesMap
 export type MemberModelSpec = z.infer<typeof MemberModelSpecSchema>;
 const autoModelOverride = Symbol("autoModelOverride");
 type ParsedTeamMember = z.infer<typeof TeamMemberSchema>;
-// Existing callers can still construct single-model members before schema parsing.
-export type TeamMember = Omit<ParsedTeamMember, "additionalModels"> & {
+// Existing callers can still construct members before schema defaults are applied.
+export type TeamMember = Omit<ParsedTeamMember, "additionalModels" | "maxConcurrency"> & {
   additionalModels?: MemberModelSpec[];
+  maxConcurrency?: number;
 };
 export type TeamPreset = z.infer<typeof TeamPresetSchema>;
 export type WorkspaceOverride = z.infer<typeof WorkspaceOverrideSchema>;
@@ -127,6 +135,10 @@ export function getMemberModelSpecs(member: TeamMember): MemberModelSpec[] {
   const { provider, model, thinkingOptionId, modeId, features } = member;
   if (provider.trim().toLowerCase() === AUTO_PROVIDER) return [];
   return [{ provider, model, thinkingOptionId, modeId, features }, ...(member.additionalModels ?? [])];
+}
+
+export function getMemberMaxConcurrency({ maxConcurrency = 1 }: Pick<TeamMember, "maxConcurrency">): number {
+  return Number.isFinite(maxConcurrency) ? Math.max(1, Math.min(MAX_MEMBER_CONCURRENCY, Math.trunc(maxConcurrency))) : 1;
 }
 
 export function hasAutoModelOverride(member: TeamMember): boolean {
@@ -179,6 +191,7 @@ export function computeTeamSyncFingerprint(settings: TeamSettingsValues): string
       commanderNoDirectEdit,
       members: members.map((member) => ({
         id: member.id, roleId: member.roleId, enabled: member.enabled, config: computeMemberConfigFingerprint(member),
+        maxConcurrency: getMemberMaxConcurrency(member),
       })),
     })),
   });
@@ -245,7 +258,7 @@ export function applySessionMemberOverridesToPreset(
   };
 }
 
-function createDefaultAdvisorMember(): TeamMember {
+function createDefaultAdvisorMember(maxConcurrency: number): ParsedTeamMember {
   return TeamMemberSchema.parse({
     id: "advisor",
     roleId: "advisor",
@@ -256,6 +269,7 @@ function createDefaultAdvisorMember(): TeamMember {
     thinkingOptionId: "",
     modeId: "",
     features: {},
+    maxConcurrency,
     responsibilities: "只读提供架构方案、技术取舍、根因定位与独立第二意见，不修改代码。",
     rolePrompt: "仅做只读分析与决策建议，绝不编辑、创建或删除任何文件，不编写业务代码。先独立审视问题、约束、备选方案与已排除路径，再给出明确推荐结论、权衡依据与关键风险。",
   });
@@ -272,6 +286,7 @@ export function createDefaultPresets(): TeamPreset[] {
         id: "backend",
         roleId: "backend",
         name: "后端开发",
+        maxConcurrency: 2,
         provider: AUTO_PROVIDER,
         model: "",
         thinkingOptionId: "",
@@ -284,6 +299,7 @@ export function createDefaultPresets(): TeamPreset[] {
         id: "frontend",
         roleId: "frontend",
         name: "前端开发",
+        maxConcurrency: 2,
         provider: AUTO_PROVIDER,
         model: "",
         thinkingOptionId: "",
@@ -291,11 +307,12 @@ export function createDefaultPresets(): TeamPreset[] {
         responsibilities: "负责 UI 组件、交互体验、样式主题及跨端响应式适配。",
         rolePrompt: "以共享接口契约为准实现界面，覆盖加载、空数据和错误状态，并验证不同屏幕尺寸与主题下的交互和可读性。",
       },
-      createDefaultAdvisorMember(),
+      createDefaultAdvisorMember(2),
       {
         id: "reviewer",
         roleId: "reviewer",
         name: "代码审查官",
+        maxConcurrency: 2,
         enabled: false,
         provider: AUTO_PROVIDER,
         model: "",
@@ -309,6 +326,7 @@ export function createDefaultPresets(): TeamPreset[] {
         id: "qa",
         roleId: "qa",
         name: "测试与验收",
+        maxConcurrency: 1,
         enabled: false,
         provider: AUTO_PROVIDER,
         model: "",
@@ -322,6 +340,7 @@ export function createDefaultPresets(): TeamPreset[] {
         id: "explorer",
         roleId: "explorer",
         name: "代码库侦察员",
+        maxConcurrency: 3,
         enabled: false,
         provider: AUTO_PROVIDER,
         model: "",
@@ -352,11 +371,11 @@ function getMemberId(member: unknown): string | undefined {
   return isSettingsRecord(member) && typeof member.id === "string" ? member.id.trim() : undefined;
 }
 
-function allocateMemberId(id: string, reserved: Set<string>): string {
+function allocateUniqueId(id: string, reserved: Set<string>, maxLength = 64): string {
   let candidate = id;
   for (let index = 2; reserved.has(candidate); index++) {
     const suffix = `-${index}`;
-    candidate = `${id.slice(0, 64 - suffix.length)}${suffix}`;
+    candidate = `${id.slice(0, maxLength - suffix.length)}${suffix}`;
   }
   reserved.add(candidate);
   return candidate;
@@ -364,13 +383,13 @@ function allocateMemberId(id: string, reserved: Set<string>): string {
 
 function addBuiltInAdvisorToV2(members: unknown[]): unknown[] {
   if (members.some((member) => hasRole(member, "advisor"))) return members;
-  const advisor = createDefaultAdvisorMember();
+  const advisor = createDefaultAdvisorMember(1);
   const reserved = new Set(members.map(getMemberId).filter((id) => id !== undefined));
   const frontendIndex = members.findIndex((member) => hasRole(member, "frontend"));
   const insertAt = frontendIndex < 0 ? members.length : frontendIndex + 1;
   return [
     ...members.slice(0, insertAt),
-    { ...advisor, id: allocateMemberId(advisor.id, reserved) },
+    { ...advisor, id: allocateUniqueId(advisor.id, reserved) },
     ...members.slice(insertAt),
   ];
 }
@@ -382,15 +401,41 @@ function deduplicateMemberIds(members: unknown[]): unknown[] {
     if (!isSettingsRecord(member)) return member;
     const id = getMemberId(member);
     if (!id) return member;
-    if (seen.has(id)) return { ...member, id: allocateMemberId(id, reserved) };
+    if (seen.has(id)) return { ...member, id: allocateUniqueId(id, reserved) };
     seen.add(id);
     return member;
   });
   return deduplicated.every((member, index) => member === members[index]) ? members : deduplicated;
 }
 
+function deduplicateMemberRoleIds(members: unknown[]): unknown[] {
+  const getRole = (member: unknown) => isSettingsRecord(member) && typeof member.roleId === "string"
+    ? member.roleId.trim().toLowerCase()
+    : undefined;
+  const reserved = new Set(members.map(getRole).filter((role) => role !== undefined));
+  const seen = new Set<string>();
+  const deduplicated = members.map((member) => {
+    if (!isSettingsRecord(member)) return member;
+    const role = getRole(member);
+    if (!role) return member;
+    if (seen.has(role)) return { ...member, roleId: allocateUniqueId(role, reserved, maxRoleIdLength) };
+    seen.add(role);
+    return member;
+  });
+  return deduplicated.every((member, index) => member === members[index]) ? members : deduplicated;
+}
+
 export function migrateTeamSettings(values: unknown, fromVersion: number): unknown {
-  if (fromVersion >= 5 || !isSettingsRecord(values) || !Array.isArray(values.presets)) return values;
+  if (fromVersion >= 6 || !isSettingsRecord(values)) return values;
+  if (values.presets === undefined) {
+    // Persist the legacy default even for old settings that relied on implicit presets.
+    const presets = createDefaultPresets().map((preset) => ({
+      ...preset,
+      members: preset.members.map((member) => ({ ...member, maxConcurrency: 1 })),
+    }));
+    return { ...values, presets };
+  }
+  if (!Array.isArray(values.presets)) return values;
   const originalPresets = values.presets;
   const presets = originalPresets.map((preset) => {
     if (!isSettingsRecord(preset) || !Array.isArray(preset.members)) return preset;
@@ -410,7 +455,13 @@ export function migrateTeamSettings(values: unknown, fromVersion: number): unkno
         ? { ...member, additionalModels: [] }
         : member);
     }
-    members = deduplicateMemberIds(members);
+    if (fromVersion < 5) members = deduplicateMemberIds(members);
+    members = deduplicateMemberRoleIds(members);
+    if (members.some((member) => isSettingsRecord(member) && member.maxConcurrency === undefined)) {
+      members = members.map((member) => isSettingsRecord(member) && member.maxConcurrency === undefined
+        ? { ...member, maxConcurrency: 1 }
+        : member);
+    }
     return members === preset.members ? preset : { ...preset, members };
   });
   return presets.every((preset, index) => preset === originalPresets[index]) ? values : { ...values, presets };
@@ -419,7 +470,7 @@ export function migrateTeamSettings(values: unknown, fromVersion: number): unkno
 export const teamSettings = defineSettings({
   id: SETTINGS_ID,
   scope: "host",
-  version: 5,
+  version: 6,
   schema: teamSettingsSchema,
   migrate: migrateTeamSettings,
 });

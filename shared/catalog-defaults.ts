@@ -1,5 +1,6 @@
 import {
   AUTO_PROVIDER,
+  getMemberMaxConcurrency,
   getMemberModelSpecs,
   hasAutoModelOverride,
   type FeatureValue,
@@ -18,7 +19,7 @@ export type MemberResolutionStatus = "explicit" | "auto-matched" | "fallback-hos
 export { evaluateSubagentSync } from "./team-sync.ts";
 
 export interface ResolvedTeamMember<Configured extends TeamMember = TeamMember> {
-  member: TeamMember & { additionalModels: ResolvedModelSpec[] };
+  member: TeamMember & { additionalModels: ResolvedModelSpec[]; maxConcurrency: number };
   configured: Configured;
   resolvedPool: ResolvedModelSpec[];
   status: MemberResolutionStatus;
@@ -245,7 +246,10 @@ export function resolveTeamMember<Configured extends TeamMember>(
     fallback?: Partial<ResolvedModelSpec>,
   ): ResolvedTeamMember<Configured> {
     return {
-      member: { ...member, ...(resolvedPool[0] ?? fallback), additionalModels: resolvedPool.slice(1) },
+      member: {
+        ...member, ...(resolvedPool[0] ?? fallback),
+        additionalModels: resolvedPool.slice(1), maxConcurrency: getMemberMaxConcurrency(member),
+      },
       configured: member,
       resolvedPool,
       status,
@@ -307,6 +311,7 @@ export function summarizeResolvedMember(resolved: ResolvedTeamMember, overridden
     modeId: resolved.member.modeId,
     features: resolved.member.features,
     poolModels: resolved.resolvedPool,
+    maxConcurrency: getMemberMaxConcurrency(resolved.configured),
     fallbackReason: resolved.fallbackReason,
     overriddenInSession,
   };

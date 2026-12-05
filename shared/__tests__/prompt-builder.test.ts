@@ -21,7 +21,7 @@ test("the commander receives both kinds of ready sync plans without permission c
   const prompt = buildCommanderPrompt({ preset, driftedSubagents });
   const drift = prompt.split("### 待自动同步的已有子智能体")[1].split("### 按需角色")[0];
   assert.doesNotMatch(drift, /team_get_roster|归档须用户明确要求/);
-  assert.match(prompt, /`team_get_roster`，按实时计划直接同步/);
+  assert.match(prompt, /`team_get_roster` 核对容量与同步计划/);
   assert.match(drift, /当前 `codex\/old-model` · 目标 `codex\/auto\/gpt-6\.2-sol` · `update-in-place`/);
   assert.match(drift, /`update_agent` 参数 `{"agentId":"child-codex","settings":{"model":"auto\/gpt-6\.2-sol"}}`/);
   assert.match(drift, /当前 `antigravity\/old-model` · 目标 `codex\/auto\/gpt-6\.2-sol` · `replace-provider`/);
@@ -37,10 +37,10 @@ test("the commander sees the session override and uses live model sync instructi
   const { resolved } = resolvePresetMembers(preset, catalog);
   const prompt = buildCommanderPrompt({ preset, resolvedMembers: resolved, sessionMemberOverrides });
   assert.match(prompt, /前端开发[\s\S]*当前会话模型覆盖已生效[\s\S]*"provider":"codex\/auto\/gpt-6\.2-sol"/);
-  assert.match(prompt, /`team_get_roster`，按实时计划直接同步/);
+  assert.match(prompt, /`team_get_roster` 核对容量与同步计划/);
   assert.match(prompt, /`update-in-place`.*`update_agent`.*`send_agent_prompt`/);
   assert.match(prompt, /`replace-provider`.*交接摘要并保留旧会话.*归档须用户明确要求/);
-  assert.match(prompt, /首选 `in-sync`.*`replace-provider` 无目标提供方会话可复用才新建/);
+  assert.match(prompt, /优先 `in-sync`.*`replace-provider` 仅按实际需求新建.*勿 1:1 克隆/);
   assert.match(prompt, /显式权限模式由用户选/);
   assert.match(prompt, /`team_update_member_model`.*重开仍生效/);
   assert.doesNotMatch(prompt, /"modeId"/);
@@ -90,7 +90,7 @@ test("the commander gets copyable native tool parameters for enabled members", (
   const advisorText = prompt.split("#### 架构顾问")[1].split("### 按需角色")[0];
   assert.match(advisorText, /`\n\n候选模型池.*\n- 候选 2：`\{"provider":"codex\/auto\/gpt-6\.2-astra","settings":\{"thinkingOptionId":"xhigh","features":\{"service_tier":"default"\}\}\}`/);
   assert.equal([...prompt.matchAll(/^- 候选 /gm)].length, 1);
-  for (const text of ["create_agent", "send_agent_prompt", "team_get_roster", "Subagents", "worktree", "避免循环轮询"]) {
+  for (const text of ["create_agent", "send_agent_prompt", "team_get_roster", "Subagents", "worktree", "严禁循环轮询 `get_agent_status`"]) {
     assert.ok(prompt.includes(text));
   }
   assert.match(prompt, /provider\/model/);
@@ -107,6 +107,9 @@ test("candidate lines include only the provider and settings present on that can
     ],
   };
   const prompt = buildCommanderPrompt({ preset: { ...preset, members: [member] } });
+  const heading = prompt.split("\n").find((line) => line.startsWith("候选模型池"));
+  assert.match(heading ?? "", /仅在限流、不可用、深度推演或异构会诊.*同模型并行复用同一主模型，缺省 `settings` 可省/);
+  assert.doesNotMatch(heading ?? "", /并发/);
   assert.match(prompt, /^- 候选 2：`\{"provider":"claude\/two"\}`$/m);
   assert.match(prompt, /^- 候选 3：`\{"provider":"codex\/three","settings":\{"modeId":"plan"\}\}`$/m);
 });
@@ -128,11 +131,28 @@ test("commander examples carry permission modes only for the explicitly selected
   assert.doesNotMatch(buildCommanderPrompt({ preset: auto }), /"modeId"/);
 });
 
+test("the commander gets role capacity, dispatch and worktree guidance with a high-cost soft limit", () => {
+  const [preset] = createDefaultPresets();
+  const prompt = buildCommanderPrompt({ preset, resolvedMembers: resolvePresetMembers(preset, catalog).resolved });
+  assert.match(prompt, /^#### 架构顾问（`advisor`） · 最大并行 2$/m);
+  assert.match(prompt, /^- 代码审查官（`reviewer`）（最大并行 2）/m);
+  assert.match(prompt, /^- 代码库侦察员（`explorer`）（最大并行 3）/m);
+  assert.doesNotMatch(prompt, /最大并行 1/);
+  assert.match(prompt, /新建必带角色、预设 `labels`.*`\[<roleId>\] #2 任务简述`/);
+  assert.match(prompt, /禁止向 `running`\/`initializing` 实例派发无关新任务.*工作区均匹配的 `idle` 实例，同批每实例至多 1 项/);
+  assert.match(prompt, /同一主模型 `create_agent` 扩容至角色上限，已满则等完成回调/);
+  assert.match(prompt, /只读角色.*共享当前工作区并行/);
+  assert.match(prompt, /可写文件白名单严格互斥且无构建、依赖、提交冲突时优先共享/);
+  assert.match(prompt, /禁止子智能体并发 `git commit` 或安装依赖/);
+  assert.match(prompt, /文件重叠、构建测试锁冲突或多方案竞争实现时.*`create_workspace\(isolation: "worktree"\)`.*审查合入/);
+  assert.match(prompt, /单指挥默认至多同时运行 1 个高成本实例（允许 Carbon × 2 或 Carbon \+ Astra），仅用户本轮明确点名要求并行多个高成本实例时，才可在角色上限内执行/);
+});
+
 test("the commander keeps completion callbacks one-way and stops acknowledgement loops", () => {
   const [preset] = createDefaultPresets();
   const prompt = buildCommanderPrompt({ preset });
   const callbackRule = prompt.match(/^5\. .+$/m)?.[0] ?? "";
-  assert.match(callbackRule, /派发用 `notifyOnFinish: true`.*单向「父等子」/);
+  assert.match(callbackRule, /同批在单轮连续派发，均设 `notifyOnFinish: true`.*结束本轮等自动完成回调.*单向「父等子」/);
   assert.match(callbackRule, /子结束自动回传/);
   assert.match(callbackRule, /禁让子用 `notifyOnFinish: true` 反向 `send_agent_prompt`/);
   assert.match(callbackRule, /主动发消息须显式传 `notifyOnFinish: false`/);

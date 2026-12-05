@@ -215,7 +215,8 @@ test("roster returns current settings, native create parameters and live team ch
   };
   const result = await liveTool.execute({}, context);
   const roster = result.structuredContent as {
-    presetId: string; members: { roleId: string; enabled: boolean; createAgentParams: unknown }[]; agents: { agentId: string }[]; agentListError: string | null;
+    presetId: string; members: { roleId: string; enabled: boolean; createAgentParams: unknown; idleCount: number }[];
+    agents: { agentId: string }[]; agentListError: string | null;
   };
   assert.deepEqual(seenCursors, [undefined, "next"]);
   assert.equal(roster.presetId, "updated");
@@ -240,7 +241,10 @@ test("roster returns current settings, native create parameters and live team ch
   const unavailable = { agents: { list: async () => { throw new Error("agent list unavailable"); } } } as unknown as PaseoApi;
   const degraded = await liveTool.execute({}, { ...context, paseo: unavailable });
   assert.match(degraded.text ?? "", /读取子智能体列表失败.*agent list unavailable/);
-  assert.deepEqual(degraded.structuredContent, { ...roster, agents: [], agentListError: "agent list unavailable" });
+  const withoutObservedAgents = roster.members.map((member) => ({ ...member, idleCount: 0 }));
+  assert.deepEqual(degraded.structuredContent, {
+    ...roster, members: withoutObservedAgents, resolvedMembers: withoutObservedAgents, agents: [], agentListError: "agent list unavailable",
+  });
 });
 
 const syncCatalog: ProviderCatalogEntry[] = [
@@ -416,7 +420,7 @@ test("saved session overrides use the base preset fingerprint and the live roste
   const data = readSyncResult(live);
   assert.equal(data.sessionMemberOverrides.backend, undefined);
   assert.equal(data.resolvedMembers[0].overriddenInSession, false);
-  assert.match(live.text ?? "", /目标 `codex\/gpt-5\.4`[\s\S]*下次向上述角色派发任务前/);
+  assert.match(live.text ?? "", /目标 `codex\/gpt-5\.4`[\s\S]*空闲漂移实例可在下次派发前/);
   assert.equal(fixture.patches.length, 2);
   const unrelated = readSyncResult(await fixture.update({ roleId: "frontend", provider: "auto" }));
   assert.deepEqual(Object.keys(unrelated.sessionMemberOverrides), ["frontend"]);
