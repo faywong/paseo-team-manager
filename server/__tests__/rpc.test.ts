@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { clearSessionOverridesRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc, type RosterCallDetailInput } from "../../shared/contracts.ts";
+import {
+  clearSessionOverridesRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc, WorkspaceTeamAgentSchema,
+  type RosterCallDetailInput,
+} from "../../shared/contracts.ts";
 import { RosterSnapshotSchema } from "../../shared/roster-timeline.ts";
 import {
   DEFAULT_TEAM_SETTINGS, getMemberModelSpecs, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL, parseTeamSettings, TeamPresetSchema,
 } from "../../shared/settings.ts";
-import type { HostAgent, HostPaseoApi } from "../paseo-types.ts";
+import type { HostAgent, HostAgentListOptions, HostPaseoApi } from "../paseo-types.ts";
 import { createRosterHistory } from "../roster-history.ts";
 import { handlePreviewCommanderPrompt, handleRosterCallDetail, handleWorkspaceTeamState, registerTeamRpcs } from "../rpc.ts";
 
@@ -28,7 +31,7 @@ const savedSnapshot = RosterSnapshotSchema.parse({
 const settings = { getSettings: () => DEFAULT_TEAM_SETTINGS, waitReady: async () => {} };
 const unusedPaseo = {} as HostPaseoApi;
 
-test("the preview RPC round-trips manual pools and defaults older summaries to an empty array", () => {
+test("the preview RPC round-trips manual pools and capacity and fills older summary defaults", () => {
   const [preset] = DEFAULT_TEAM_SETTINGS.presets;
   const draft = TeamPresetSchema.parse({ ...preset, members: [{
     ...preset.members[0], provider: "claude", model: "claude-sonnet", thinkingOptionId: "high",
@@ -37,9 +40,12 @@ test("the preview RPC round-trips manual pools and defaults older summaries to a
   const input = previewCommanderPromptRpc.input.parse({ preset: draft });
   const output = previewCommanderPromptRpc.output.parse(handlePreviewCommanderPrompt(input, DEFAULT_TEAM_SETTINGS, homeDir));
   assert.deepEqual(output.resolvedMembers[0].poolModels, getMemberModelSpecs(draft.members[0]));
+  assert.equal(output.resolvedMembers[0].maxConcurrency, 2);
   assert.match(output.commanderPrompt, /- 候选 2：`\{"provider":"codex\/gpt-5\.4","settings":\{"modeId":"auto"\}\}`/);
-  const { poolModels: _poolModels, ...legacy } = output.resolvedMembers[0];
-  assert.deepEqual(previewCommanderPromptRpc.output.parse({ ...output, resolvedMembers: [legacy] }).resolvedMembers[0].poolModels, []);
+  const { poolModels: _poolModels, maxConcurrency: _maxConcurrency, ...legacy } = output.resolvedMembers[0];
+  const { resolvedMembers: [parsed] } = previewCommanderPromptRpc.output.parse({ ...output, resolvedMembers: [legacy] });
+  assert.deepEqual(parsed.poolModels, []);
+  assert.equal(parsed.maxConcurrency, 1);
 });
 
 test("the registered RPC returns a recorded snapshot without accessing settings, catalog, or the agent", async () => {
@@ -65,8 +71,9 @@ test("the registered RPC returns a recorded snapshot without accessing settings,
   assert.equal(getRosterCallDetailRpc.input.safeParse({ agentId, callId: "" }).success, false);
 });
 
-test("workspace panel calculates child drift per parent and exposes a unique active commander", async () => {
+test("workspace panel includes only locally parented worktree children and computes each parent's drift", async () => {
   const featureOverrides = { backend: { provider: "codex", model: "parent-one-model" } };
+  const worktree = { workspaceId: "other", cwd: `${cwd}-worktree` };
   const agent = (id: string, fields: Partial<HostAgent> = {}) => ({
     id, cwd, workspaceId: "workspace", provider: "codex", labels: {}, title: id, model: "old",
     currentModeId: null, updatedAt: recordedAt, status: "idle" as const, ...fields,
@@ -74,26 +81,41 @@ test("workspace panel calculates child drift per parent and exposes a unique act
   const child = (id: string, parentId: string, fields: Partial<HostAgent> = {}) => agent(id, {
     labels: { [PARENT_AGENT_ID_LABEL]: parentId, [LABEL_KEYS.role]: "backend" }, ...fields,
   });
+  const oneRemote = child("one-child-elsewhere", "one", worktree);
   const entries = [
     agent("one", { metadata: { [METADATA_KEYS.memberOverrides]: featureOverrides } }),
     agent("two", { cwd: `${cwd}/alt`, metadata: { [METADATA_KEYS.memberOverrides]: { backend: { provider: "claude", model: "parent-two-model" } } } }),
     agent("closed", { status: "closed" }),
     agent("background", { background: true }),
     agent("archived", { archivedAt: recordedAt }),
-    agent("other-workspace", { workspaceId: "other" }),
+    agent("other-workspace", worktree),
     child("one-child", "one"),
     child("two-child", "two"),
-    child("one-child-elsewhere", "one", { workspaceId: "other" }),
+    oneRemote,
+    child("two-child-elsewhere", "two", worktree),
+    child("outside-child", "other-workspace", worktree),
+    child("outside-grandchild", "one-child", worktree),
+    child("outside-closed", "one", { ...worktree, status: "closed" }),
+    child("outside-archived", "one", { ...worktree, archivedAt: recordedAt }),
     child("orphan", "other-workspace"),
     child("closed-child", "closed"),
   ];
+  const parentQueries: string[] = [];
   const paseo = {
     workspaces: { ref: () => ({ refresh: async () => ({ workspaceDirectory: cwd }) }) },
-    agents: { list: async () => ({ entries: entries.map((agent) => ({ agent })), pageInfo: { nextCursor: null } }) },
+    agents: {
+      ref: (id: string) => ({ refresh: async () => ({ agent: entries.find((item) => item.id === id) }) }),
+      list: async (options?: HostAgentListOptions) => {
+        const parentId = options?.filter?.labels?.[PARENT_AGENT_ID_LABEL];
+        if (parentId) parentQueries.push(parentId);
+        // Return unfiltered and duplicate entries so the handler must enforce its own scope.
+        return { entries: [...entries, oneRemote].map((agent) => ({ agent })), pageInfo: { nextCursor: null } };
+      },
+    },
   } as unknown as HostPaseoApi;
   const scopes = new Set<string | undefined>();
-  const getState = async () => getWorkspaceTeamStateRpc.output.parse(await handleWorkspaceTeamState(
-    { workspaceId: "workspace" }, paseo, DEFAULT_TEAM_SETTINGS, homeDir, async (directory) => {
+  const getState = async (agentId?: string) => getWorkspaceTeamStateRpc.output.parse(await handleWorkspaceTeamState(
+    { workspaceId: "workspace", agentId }, paseo, DEFAULT_TEAM_SETTINGS, homeDir, async (directory) => {
       scopes.add(directory);
       return [];
     },
@@ -103,6 +125,7 @@ test("workspace panel calculates child drift per parent and exposes a unique act
   assert.equal(multiple.activeCommanderId, null);
   assert.deepEqual(multiple.sessionMemberOverrides, {});
   assert.deepEqual(scopes, new Set([cwd, `${cwd}/alt`]));
+  assert.deepEqual(parentQueries, ["one", "two"]);
   const view = (id: string) => multiple.agents.find(({ agentId }) => agentId === id);
   assert.equal(view("one-child")?.syncStatus, "update-in-place");
   assert.equal(view("one-child")?.targetProviderModel, "codex/parent-one-model");
@@ -110,12 +133,48 @@ test("workspace panel calculates child drift per parent and exposes a unique act
   assert.equal(view("two-child")?.targetProviderModel, "claude/parent-two-model");
   assert.equal(view("orphan")?.syncStatus, undefined);
   assert.equal(view("closed-child")?.syncStatus, undefined);
-  assert.equal(view("one-child-elsewhere"), undefined);
+  const remote = view("one-child-elsewhere");
+  assert.equal(remote?.syncStatus, "update-in-place");
+  assert.equal(remote?.targetProviderModel, "codex/parent-one-model");
+  assert.equal(remote?.isExternalWorktree, true);
+  assert.equal(remote?.agentWorkspaceId, worktree.workspaceId);
+  assert.equal(remote?.cwd, worktree.cwd);
+  assert.equal(view("two-child-elsewhere")?.syncStatus, "replace-provider");
+  assert.equal(view("one-child")?.isExternalWorktree, false);
+  assert.equal(multiple.agents.filter(({ agentId }) => agentId === "one-child-elsewhere").length, 1);
+  for (const id of ["other-workspace", "outside-child", "outside-grandchild", "outside-closed", "outside-archived"]) {
+    assert.equal(view(id), undefined, id);
+  }
   assert.equal(view("archived"), undefined);
+
+  parentQueries.length = 0;
+  const selected = await getState("one");
+  assert.deepEqual(parentQueries, ["one"]);
+  assert.deepEqual(selected.agents.filter(({ isExternalWorktree }) => isExternalWorktree).map(({ agentId }) => agentId), ["one-child-elsewhere"]);
+  assert.equal(selected.agents.find(({ agentId }) => agentId === "one-child-elsewhere")?.syncStatus, "update-in-place");
+  for (const requestedId of ["one-child", "other-workspace"]) {
+    parentQueries.length = 0;
+    const fallback = await getState(requestedId);
+    assert.deepEqual(parentQueries, ["one", "two"]);
+    assert.deepEqual(fallback.agents.filter(({ isExternalWorktree }) => isExternalWorktree).map(({ agentId }) => agentId),
+      ["one-child-elsewhere", "two-child-elsewhere"]);
+  }
+
   entries[1] = agent("two", { status: "closed" });
   const unique = await getState();
   assert.equal(unique.activeCommanderId, "one");
   assert.deepEqual(unique.sessionMemberOverrides, featureOverrides);
+});
+
+test("legacy workspace agent payloads receive the worktree defaults", () => {
+  const view = {
+    agentId, title: null, roleId: "advisor", presetId: "preset", parentAgentId: "parent",
+    provider: "codex", model: null, modeId: null, thinkingOptionId: null, status: "idle",
+    isCommander: false, background: false, updatedAt: recordedAt,
+  };
+  assert.deepEqual(WorkspaceTeamAgentSchema.parse(view), {
+    ...view, agentWorkspaceId: null, cwd: null, isExternalWorktree: false,
+  });
 });
 
 test("agent panel prefers the session directory and accepts an explicit cwd override", async () => {

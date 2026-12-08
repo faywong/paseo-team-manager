@@ -261,7 +261,7 @@ describe("roster snapshot grouping and summary helpers", () => {
     );
   });
 
-  it("computes enabled, total, live subagent, and pending sync counts", () => {
+  it("computes enabled, total, live subagent, running, and pending sync counts", () => {
     const snapshot = makeSnapshot();
     const stats = summarizeRosterSnapshot(snapshot);
     assert.deepEqual(stats, {
@@ -269,6 +269,7 @@ describe("roster snapshot grouping and summary helpers", () => {
       optionalCount: 1,
       totalMembers: 3,
       liveAgentCount: 2,
+      runningAgentCount: 1,
       pendingSyncCount: 1,
     });
   });
@@ -286,6 +287,7 @@ describe("roster snapshot grouping and summary helpers", () => {
       assert.equal(withDrift.presetName, "Full-stack Development Team");
       assert.equal(withDrift.enabledCount, 2);
       assert.equal(withDrift.liveAgentCount, 2);
+      assert.equal(withDrift.runningAgentCount, 1);
       assert.equal(withDrift.pendingSyncCount, 1);
     }
     assert.equal(getHeaderSummaryTone(withDrift), "statusWarning");
@@ -571,6 +573,149 @@ describe("status tones, config formatting, timestamps, and auto-fetch guard", ()
     assert.deepEqual(
       parsed.embeddedSnapshot?.members[0]?.poolModels[1],
       dualPoolMember.poolModels?.[1],
+    );
+  });
+
+  it("counts running and initializing subagents and preserves v0.5.0 concurrency/worktree fields with legacy v1 compatibility", () => {
+    const parallelSnapshot = makeSnapshot({
+      members: [
+        makeMember({
+          roleId: "backend",
+          name: "Backend",
+          maxConcurrency: 3,
+          runningCount: 2,
+          idleCount: 1,
+          availableSlots: 1,
+        }),
+      ],
+      agents: [
+        {
+          agentId: "ag-run",
+          roleId: "backend",
+          title: "[backend #1] API",
+          provider: "codex",
+          model: "gpt-5.4",
+          status: "running",
+          agentWorkspaceId: "ws-main",
+          cwd: "/Users/dev/app",
+          isExternalWorktree: false,
+          syncStatus: "in-sync",
+          syncReason: null,
+          targetProviderModel: null,
+        },
+        {
+          agentId: "ag-init-wt",
+          roleId: "backend",
+          title: "[backend #2] Worker",
+          provider: "codex",
+          model: "gpt-5.4",
+          status: "initializing",
+          agentWorkspaceId: "ws-wt-2",
+          cwd: "/Users/dev/.paseo/worktrees/wt-backend-2",
+          isExternalWorktree: true,
+          syncStatus: "in-sync",
+          syncReason: null,
+          targetProviderModel: null,
+        },
+        {
+          agentId: "ag-idle",
+          roleId: "backend",
+          title: "[backend #3] Idle",
+          provider: "codex",
+          model: "gpt-5.4",
+          status: "idle",
+          syncStatus: "in-sync",
+          syncReason: null,
+          targetProviderModel: null,
+        },
+        {
+          agentId: "ag-closed",
+          roleId: "backend",
+          title: "[backend #4] Closed",
+          provider: "codex",
+          model: "gpt-5.4",
+          status: "closed",
+          syncStatus: "in-sync",
+          syncReason: null,
+          targetProviderModel: null,
+        },
+      ],
+    });
+
+    const stats = summarizeRosterSnapshot(parallelSnapshot);
+    assert.equal(stats.liveAgentCount, 3);
+    assert.equal(stats.runningAgentCount, 2);
+
+    const header = describeRosterCardHeaderState({
+      status: "completed",
+      snapshot: parallelSnapshot,
+      hasEmbeddedText: false,
+      hasError: false,
+    });
+    assert.equal(header.kind, "snapshot");
+    if (header.kind === "snapshot") {
+      assert.equal(header.runningAgentCount, 2);
+      assert.equal(header.liveAgentCount, 3);
+      assert.equal(header.pendingSyncCount, 0);
+    }
+
+    // Legacy v1 snapshot omitting all v0.5.0 fields parses and summarizes safely
+    const legacyRawSnapshot = {
+      enabled: true,
+      presetId: "default-fullstack",
+      presetName: "Legacy Team",
+      members: [
+        {
+          roleId: "backend",
+          name: "Backend",
+          enabled: true,
+          status: "explicit",
+          configuredProvider: "codex",
+          configuredModel: "gpt-5.4",
+          provider: "codex",
+          model: "gpt-5.4",
+        },
+      ],
+      agents: [
+        {
+          agentId: "ag-legacy",
+          roleId: "backend",
+          title: "Legacy backend",
+          provider: "codex",
+          model: "gpt-5.4",
+          status: "idle",
+        },
+      ],
+    };
+
+    const legacyItem: ToolCallTimelineItem = {
+      type: "tool_call",
+      callId: "call-legacy-v1",
+      name: "team_get_roster",
+      status: "completed",
+      error: null,
+      detail: {
+        type: "unknown",
+        input: {},
+        output: { structuredContent: legacyRawSnapshot },
+      },
+    };
+    const transformed = transformRosterToolCall({
+      item: legacyItem,
+      phase: "complete",
+    });
+    assert.ok(transformed);
+    const parsed = RosterTimelineItemDataSchema.parse(transformed.items[0].data);
+    assert.equal(parsed.embeddedSnapshot?.members[0]?.maxConcurrency, 1);
+    assert.equal(parsed.embeddedSnapshot?.members[0]?.runningCount, 0);
+    assert.equal(parsed.embeddedSnapshot?.members[0]?.idleCount, 0);
+    assert.equal(parsed.embeddedSnapshot?.members[0]?.availableSlots, 0);
+    assert.equal(parsed.embeddedSnapshot?.agents[0]?.isExternalWorktree, false);
+    assert.equal(parsed.embeddedSnapshot?.agents[0]?.agentWorkspaceId, null);
+    assert.equal(parsed.embeddedSnapshot?.agents[0]?.cwd, null);
+    assert.equal(
+      summarizeRosterSnapshot(parsed.embeddedSnapshot!).runningAgentCount,
+      0,
     );
   });
 });

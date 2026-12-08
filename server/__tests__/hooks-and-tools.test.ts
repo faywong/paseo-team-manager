@@ -133,8 +133,10 @@ test("open skips history and background and adds the commander prompt and roster
   assert.deepEqual(result?.tools, [tool]);
   assert.equal(result?.tools[0].name, "team_get_roster");
   assert.equal(result?.appendSystemPrompt?.[0], "Existing prompt");
-  assert.match(result?.appendSystemPrompt?.[1] ?? "", /Commander/);
-  assert.doesNotMatch(result?.appendSystemPrompt?.[1] ?? "", /"modeId"/);
+  const prompt = result?.appendSystemPrompt?.[1] ?? "";
+  assert.match(prompt, /Commander/);
+  assert.match(prompt.split("### 按需角色")[0], /### 常驻团队成员[\s\S]*#### 运维与部署（`devops`）/);
+  assert.doesNotMatch(prompt, /"modeId"/);
   assert.equal(openRequest.tools.length, 0);
 });
 
@@ -178,6 +180,29 @@ test("advisor children receive read-only advice instructions without commander t
   assert.doesNotMatch(prompt, /Commander|team_get_roster|team_update_member_model/);
 });
 
+test("DevOps children receive deployment instructions and inherit the session permission mode", () => {
+  const createRequest = {
+    config: { provider: "codex", cwd, title: "[devops] 发布" },
+    metadata: { [METADATA_KEYS.roleId]: "devops" },
+  };
+  const created = applyAgentCreateBefore(createRequest, settings, homeDir, codexCatalog);
+  assert.deepEqual(created?.config, {
+    ...createRequest.config,
+    model: "auto/gpt-6.2-sol",
+    thinkingOptionId: "xhigh",
+    providerOptions: { service_tier: "default" },
+  });
+  const result = applyAgentOpenBefore({
+    ...openRequest, labels: { ...parentLabel, [LABEL_KEYS.role]: "devops" }, metadata: created?.metadata ?? {},
+  }, settings, tool, homeDir, codexCatalog);
+  assert.deepEqual(result?.tools, []);
+  const prompt = result?.appendSystemPrompt?.[0] ?? "";
+  assert.match(prompt, /运维与部署（`devops`）[\s\S]*CI\/CD/);
+  assert.match(prompt, /仅在收到明确验收通过与部署目标后执行构建、发布与上线流程/);
+  assert.match(prompt, /密钥边界与回滚预案.*禁止修改无关业务代码或泄漏敏感凭证.*健康检查与冒烟验证.*回滚方式/);
+  assert.doesNotMatch(prompt, /Commander|team_get_roster|team_update_member_model/);
+});
+
 test("roster returns current settings, native create parameters and live team children across pages", async () => {
   const backendLabels = { ...parentLabel, [LABEL_KEYS.role]: "backend" };
   const agent = (id: string, fields: Partial<PaseoAgent> = {}) => ({
@@ -215,12 +240,14 @@ test("roster returns current settings, native create parameters and live team ch
   };
   const result = await liveTool.execute({}, context);
   const roster = result.structuredContent as {
-    presetId: string; members: { roleId: string; enabled: boolean; createAgentParams: unknown }[]; agents: { agentId: string }[]; agentListError: string | null;
+    presetId: string; members: { roleId: string; enabled: boolean; createAgentParams: unknown; idleCount: number }[];
+    agents: { agentId: string }[]; agentListError: string | null;
   };
   assert.deepEqual(seenCursors, [undefined, "next"]);
   assert.equal(roster.presetId, "updated");
   assert.deepEqual(roster.members.map(({ roleId, enabled }) => [roleId, enabled]), [
-    ["backend", true], ["frontend", true], ["advisor", true], ["reviewer", false], ["qa", false], ["explorer", false],
+    ["backend", true], ["frontend", true], ["advisor", true], ["devops", true],
+    ["reviewer", false], ["qa", false], ["explorer", false],
   ]);
   assert.deepEqual(roster.members[0].createAgentParams, {
     provider: "codex/auto/gpt-6.2-sol",
@@ -240,7 +267,10 @@ test("roster returns current settings, native create parameters and live team ch
   const unavailable = { agents: { list: async () => { throw new Error("agent list unavailable"); } } } as unknown as PaseoApi;
   const degraded = await liveTool.execute({}, { ...context, paseo: unavailable });
   assert.match(degraded.text ?? "", /读取子智能体列表失败.*agent list unavailable/);
-  assert.deepEqual(degraded.structuredContent, { ...roster, agents: [], agentListError: "agent list unavailable" });
+  const withoutObservedAgents = roster.members.map((member) => ({ ...member, idleCount: 0 }));
+  assert.deepEqual(degraded.structuredContent, {
+    ...roster, members: withoutObservedAgents, resolvedMembers: withoutObservedAgents, agents: [], agentListError: "agent list unavailable",
+  });
 });
 
 const syncCatalog: ProviderCatalogEntry[] = [
@@ -416,7 +446,7 @@ test("saved session overrides use the base preset fingerprint and the live roste
   const data = readSyncResult(live);
   assert.equal(data.sessionMemberOverrides.backend, undefined);
   assert.equal(data.resolvedMembers[0].overriddenInSession, false);
-  assert.match(live.text ?? "", /目标 `codex\/gpt-5\.4`[\s\S]*下次向上述角色派发任务前/);
+  assert.match(live.text ?? "", /目标 `codex\/gpt-5\.4`[\s\S]*空闲漂移实例可在下次派发前/);
   assert.equal(fixture.patches.length, 2);
   const unrelated = readSyncResult(await fixture.update({ roleId: "frontend", provider: "auto" }));
   assert.deepEqual(Object.keys(unrelated.sessionMemberOverrides), ["frontend"]);

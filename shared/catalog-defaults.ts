@@ -1,5 +1,6 @@
 import {
   AUTO_PROVIDER,
+  getMemberMaxConcurrency,
   getMemberModelSpecs,
   hasAutoModelOverride,
   type FeatureValue,
@@ -18,7 +19,7 @@ export type MemberResolutionStatus = "explicit" | "auto-matched" | "fallback-hos
 export { evaluateSubagentSync } from "./team-sync.ts";
 
 export interface ResolvedTeamMember<Configured extends TeamMember = TeamMember> {
-  member: TeamMember & { additionalModels: ResolvedModelSpec[] };
+  member: TeamMember & { additionalModels: ResolvedModelSpec[]; maxConcurrency: number };
   configured: Configured;
   resolvedPool: ResolvedModelSpec[];
   status: MemberResolutionStatus;
@@ -45,6 +46,11 @@ const ROLE_ALIASES: Record<string, string> = {
   architect: "advisor",
   consultant: "advisor",
   "second-opinion": "advisor",
+  ops: "devops",
+  sre: "devops",
+  deploy: "devops",
+  release: "devops",
+  infra: "devops",
   review: "reviewer",
   audit: "reviewer",
   research: "explorer",
@@ -69,6 +75,11 @@ const ROLE_PREFERENCES: Record<string, RolePreferences> = {
       { provider: "codex", modelIds: ["auto/gpt-6.2-astra"], thinkingIds: ["xhigh", "high"], allowHighCost: true },
     ],
     modelIds: ["gemini-4-carbon", "gemini-4-neon", "auto/gpt-6.2-sol"],
+    thinkingIds: ["xhigh", "high", "medium"],
+  },
+  devops: {
+    providers: ["codex", "claude", "antigravity"],
+    modelIds: ["auto/gpt-6.2-sol"],
     thinkingIds: ["xhigh", "high", "medium"],
   },
   reviewer: {
@@ -245,7 +256,10 @@ export function resolveTeamMember<Configured extends TeamMember>(
     fallback?: Partial<ResolvedModelSpec>,
   ): ResolvedTeamMember<Configured> {
     return {
-      member: { ...member, ...(resolvedPool[0] ?? fallback), additionalModels: resolvedPool.slice(1) },
+      member: {
+        ...member, ...(resolvedPool[0] ?? fallback),
+        additionalModels: resolvedPool.slice(1), maxConcurrency: getMemberMaxConcurrency(member),
+      },
       configured: member,
       resolvedPool,
       status,
@@ -307,6 +321,7 @@ export function summarizeResolvedMember(resolved: ResolvedTeamMember, overridden
     modeId: resolved.member.modeId,
     features: resolved.member.features,
     poolModels: resolved.resolvedPool,
+    maxConcurrency: getMemberMaxConcurrency(resolved.configured),
     fallbackReason: resolved.fallbackReason,
     overriddenInSession,
   };

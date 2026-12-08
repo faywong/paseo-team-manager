@@ -121,6 +121,16 @@ const POOL_BADGE_PALETTE: DualPalette<PillPalette> = {
   dark: { bg: "#251C42", border: "#5E43B5", text: "#C5B3FF" },
 };
 
+const PARALLEL_BADGE_PALETTE: DualPalette<PillPalette> = {
+  light: { bg: "#E6F6F8", border: "#88CFD9", text: "#0E6877" },
+  dark: { bg: "#122B30", border: "#246A78", text: "#7CD8E8" },
+};
+
+const WORKTREE_BADGE_PALETTE: DualPalette<PillPalette> = {
+  light: { bg: "#EDF3F6", border: "#A7C2CE", text: "#2A5868" },
+  dark: { bg: "#192930", border: "#3B6474", text: "#96C7D8" },
+};
+
 const UNAVAILABLE_BADGE_PALETTE: DualPalette<PillPalette> = {
   light: { bg: "#FEF3E6", border: "#F3B77A", text: "#B45309" },
   dark: { bg: "#382210", border: "#9A5218", text: "#FDBA74" },
@@ -155,6 +165,22 @@ export function getPoolBadgePalette(
 ): PillPalette {
   const isDark = isDarkSurfaceColor(surfaceColor, foregroundColor);
   return isDark ? POOL_BADGE_PALETTE.dark : POOL_BADGE_PALETTE.light;
+}
+
+export function getParallelBadgePalette(
+  surfaceColor: string,
+  foregroundColor?: string | null,
+): PillPalette {
+  const isDark = isDarkSurfaceColor(surfaceColor, foregroundColor);
+  return isDark ? PARALLEL_BADGE_PALETTE.dark : PARALLEL_BADGE_PALETTE.light;
+}
+
+export function getWorktreeBadgePalette(
+  surfaceColor: string,
+  foregroundColor?: string | null,
+): PillPalette {
+  const isDark = isDarkSurfaceColor(surfaceColor, foregroundColor);
+  return isDark ? WORKTREE_BADGE_PALETTE.dark : WORKTREE_BADGE_PALETTE.light;
 }
 
 export interface ModelSpecPillsRowProps {

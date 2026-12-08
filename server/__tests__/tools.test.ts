@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { resolvePresetMembers } from "../../shared/catalog-defaults.ts";
+import type { ProviderCatalogEntry } from "../../shared/contracts.ts";
 import { extractEmbeddedRosterOutput, RosterSnapshotSchema } from "../../shared/roster-timeline.ts";
 import { DEFAULT_TEAM_SETTINGS, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL } from "../../shared/settings.ts";
-import type { HostPaseoApi } from "../paseo-types.ts";
+import type { HostAgent, HostPaseoApi } from "../paseo-types.ts";
 import type { RosterHistory } from "../roster-history.ts";
-import { createRosterTool, resolveAgentLiveRosterSnapshot } from "../tools.ts";
+import { createRosterTool, createUpdateMemberModelTool, listCommanderDriftedSubagents, resolveAgentLiveRosterSnapshot } from "../tools.ts";
 
 const homeDir = "/Users/tester";
 const cwd = `${homeDir}/project`;
@@ -12,19 +14,32 @@ const commander = {
   id: "commander", workspaceId: "workspace", cwd, parentAgentId: null, provider: "codex", title: "Commander",
   metadata: { [METADATA_KEYS.teamEnabled]: false }, background: false,
 };
-const currentCommander = { ...commander, labels: {}, metadata: { [METADATA_KEYS.teamEnabled]: true } };
+const currentCommander = { ...commander, status: "idle", labels: {}, metadata: { [METADATA_KEYS.teamEnabled]: true } };
 const child = {
-  ...commander, id: "backend", title: null, model: null, status: "idle",
+  ...commander, id: "backend", title: null, model: null, status: "idle" as const,
   labels: { [PARENT_AGENT_ID_LABEL]: commander.id, [LABEL_KEYS.role]: "backend" },
 };
 
-function createHost({ listError }: { listError?: string } = {}): HostPaseoApi {
+const catalog: ProviderCatalogEntry[] = [
+  { provider: "codex", label: "Codex", enabled: true, status: "ready", defaultModeId: "plan", modes: [{ id: "plan", label: "Plan" }],
+    models: [{ id: "main", label: "Main", isDefault: true, thinkingOptions: [] }], controls: [] },
+  { provider: "claude", label: "Claude", enabled: true, status: "ready", defaultModeId: null, modes: [],
+    models: [{ id: "alternate", label: "Alternate", thinkingOptions: [] }], controls: [] },
+];
+const catalogCache = { ensureFresh: async () => catalog };
+const external = { workspaceId: "worktree-2", cwd: `${cwd}-worktree-2` };
+
+function createHost({ children = [child], listError }: { children?: readonly Partial<HostAgent>[]; listError?: string } = {}): HostPaseoApi {
+  let metadata: HostAgent["metadata"] = currentCommander.metadata;
   return {
     agents: {
-      ref: (id: string) => ({ refresh: async () => id === commander.id ? { agent: currentCommander } : null }),
+      ref: (id: string) => ({
+        refresh: async () => id === commander.id ? { agent: { ...currentCommander, metadata } } : null,
+        setMetadata: async (patch: HostAgent["metadata"]) => { metadata = { ...metadata, ...patch }; },
+      }),
       list: async () => {
         if (listError) throw new Error(listError);
-        return { entries: [{ agent: child }], pageInfo: { nextCursor: null } };
+        return { entries: children.map((agent) => ({ agent })), pageInfo: { nextCursor: null } };
       },
     },
   } as unknown as HostPaseoApi;
@@ -54,6 +69,108 @@ test("roster tool records a schema-valid snapshot without changing the model-fac
   assert.equal(snapshot.enabled, true);
   assert.equal(snapshot.agents[0].roleId, "backend");
   assert.deepEqual(await resolveAgentLiveRosterSnapshot(paseo, commander.id, DEFAULT_TEAM_SETTINGS, homeDir, []), snapshot);
+});
+
+test("the roster counts busy children by canonical role across worktrees and excludes idle agents from the slot limit", async () => {
+  const preset = DEFAULT_TEAM_SETTINGS.presets[0];
+  const settings = { ...DEFAULT_TEAM_SETTINGS, presets: [{ ...preset, members: preset.members.map((member) => member.roleId === "backend" ? {
+    ...member, roleId: "Backend", provider: "codex", model: "main",
+    additionalModels: [{ provider: "claude", model: "alternate", thinkingOptionId: "", modeId: "", features: {} }],
+  } : member) }] };
+  const running = { ...child, id: "backend-running", status: "running" as const, model: "main" };
+  const idle = { ...child, id: "backend-idle", provider: "claude", model: "alternate" };
+  const initializing = {
+    ...child, ...external, id: "backend-initializing", title: "[BACKEND #2] API",
+    status: "initializing" as const, provider: "claude", model: "alternate",
+    labels: { [PARENT_AGENT_ID_LABEL]: commander.id },
+  };
+  const tool = createRosterTool(() => settings, homeDir, catalogCache);
+  const getResult = (children: readonly Partial<HostAgent>[]) => tool.execute({}, {
+    agent: commander, paseo: createHost({ children }), signal: new AbortController().signal,
+  });
+
+  const spare = await getResult([running, idle]);
+  const backend = extractEmbeddedRosterOutput(spare).snapshot?.members.find(({ roleId }) => roleId === "Backend");
+  assert.equal(backend?.maxConcurrency, 2);
+  assert.equal(backend?.runningCount, 1);
+  assert.equal(backend?.idleCount, 1);
+  assert.equal(backend?.availableSlots, 1);
+  assert.match(spare.text ?? "", /^  并行上限 2 · 运行中 1\/2 · 空闲 1 · 剩余槽位 1（本轮复用\+新建合计不超过 1）$/m);
+  assert.match(spare.text ?? "", /^空闲（idle）可复用子智能体不占并行上限，默认保留供后续复用，无需每次任务完成后归档。$/m);
+
+  const full = await getResult([running, idle, initializing,
+    { ...running, id: "unrelated", labels: { [PARENT_AGENT_ID_LABEL]: "other" } },
+    { ...running, id: "archived", archivedAt: "2026-12-01T08:00:00Z" },
+    { ...running, id: "background", background: true },
+    { ...running, id: "closed", status: "closed" },
+  ]);
+  const snapshot = extractEmbeddedRosterOutput(full).snapshot;
+  const structured = full.structuredContent as Pick<NonNullable<typeof snapshot>, "members" | "agents">;
+  assert.equal(snapshot?.members[0].runningCount, 2);
+  assert.equal(snapshot?.members[0].idleCount, 1);
+  assert.equal(snapshot?.members[0].availableSlots, 0);
+  assert.equal(structured.members[0].availableSlots, 0);
+  assert.equal(snapshot?.members[1].availableSlots, 2);
+  assert.equal(snapshot?.agents.length, 3);
+  const remote = snapshot?.agents.find(({ agentId }) => agentId === initializing.id);
+  assert.equal(remote?.agentWorkspaceId, external.workspaceId);
+  assert.equal(remote?.cwd, external.cwd);
+  assert.equal(remote?.isExternalWorktree, true);
+  assert.match(full.text ?? "", /^  并行上限 2 · 运行中 2\/2 · 空闲 1 · 剩余槽位 0（已达并行上限，严禁再派发，请等完成回调）$/m);
+  assert.match(full.text ?? "", /^  并行上限 2 · 运行中 0\/2 · 空闲 0 · 剩余槽位 2（本轮复用\+新建合计不超过 2）$/m);
+  assert.ok(full.text?.includes(`worktree \`${external.cwd}\``));
+});
+
+test("the roster shows single-slot capacity for core and on-demand roles and omits the retention reminder without idle children", async () => {
+  const paseo = createHost({ children: [{
+    ...child,
+    id: "devops-running",
+    status: "running",
+    labels: { ...child.labels, [LABEL_KEYS.role]: "devops" },
+  }] });
+  const tool = createRosterTool(() => DEFAULT_TEAM_SETTINGS, homeDir, catalogCache);
+  const { text = "" } = await tool.execute({}, { agent: commander, paseo, signal: new AbortController().signal });
+  assert.match(text, /^- .*`devops`，常驻.*\n  并行上限 1 · 运行中 1\/1 · 空闲 0 · 剩余槽位 0（已达并行上限，严禁再派发，请等完成回调）$/m);
+  assert.match(text, /^- .*`qa`，按需.*\n  并行上限 1 · 运行中 0\/1 · 空闲 0 · 剩余槽位 1（本轮复用\+新建合计不超过 1）$/m);
+  assert.doesNotMatch(text, /空闲（idle）可复用子智能体/);
+});
+
+test("busy children are skipped on reopen and defer both kinds of sync in the roster and update tool", async () => {
+  const children = [
+    { ...child, id: "busy-update", status: "running" as const, model: "old" },
+    { ...child, ...external, id: "busy-replace", status: "initializing" as const, provider: "claude", model: "alternate" },
+    { ...child, id: "idle-update", model: "old" },
+  ];
+  const paseo = createHost({ children });
+  const getSettings = () => DEFAULT_TEAM_SETTINGS;
+  const preset = getSettings().presets[0];
+  const { resolved } = resolvePresetMembers(preset, catalog);
+  const openPlan = await listCommanderDriftedSubagents(paseo, commander.id, resolved, preset.id);
+  assert.deepEqual(openPlan.map(({ agentId }) => agentId), ["idle-update"]);
+
+  const context = { agent: commander, paseo, signal: new AbortController().signal };
+  const roster = await createRosterTool(getSettings, homeDir, catalogCache).execute({}, context);
+  const update = await createUpdateMemberModelTool(getSettings, homeDir, catalogCache)
+    .execute({ roleId: "backend", provider: "codex/main" }, context);
+  for (const [result, field] of [[roster, "agents"], [update, "affectedAgents"]] as const) {
+    assert.equal(result.isError, undefined);
+    const text = result.text ?? "";
+    const output = result.structuredContent as Record<typeof field, {
+      agentId: string; syncStatus: string; updateAgentParams: unknown; createAgentParams: unknown;
+    }[]>;
+    const busy = output[field].filter(({ agentId }) => agentId.startsWith("busy-"));
+    assert.deepEqual(busy.map(({ syncStatus, updateAgentParams, createAgentParams }) =>
+      [syncStatus, updateAgentParams, createAgentParams]), [
+      ["update-in-place", null, null], ["replace-provider", null, null],
+    ]);
+    assert.deepEqual(output[field].find(({ agentId }) => agentId === "idle-update")?.updateAgentParams,
+      { agentId: "idle-update", settings: { model: "main" } });
+    assert.equal(text.match(/运行中（待本轮完成后再同步，切勿中途变更）/g)?.length, 2);
+    assert.equal(text.match(/`update_agent` 参数/g)?.length, 1);
+    assert.doesNotMatch(text, /`create_agent` 参数|"modeId"/);
+    assert.match(text, /空闲漂移实例.*\n运行中漂移实例.*\n仅按实际任务需求新建替代会话，勿 1:1 克隆多个旧会话/);
+    assert.ok(text.includes(`worktree \`${external.cwd}\``));
+  }
 });
 
 test("live roster reports a missing agent or a degraded agent listing", async () => {

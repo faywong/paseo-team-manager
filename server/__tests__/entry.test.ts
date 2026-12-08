@@ -205,7 +205,8 @@ test("entry registers both hooks and all RPCs, uses a racing settings update and
   const other = getWorkspaceTeamStateRpc.output.parse(await call(getWorkspaceTeamStateRpc.name, { workspaceId: "workspace", agentId: "other" }));
   assert.equal(other.decisionSource, "global-default");
   assert.deepEqual(other.sessionMemberOverrides, {});
-  assert.equal(other.agents[1].syncStatus, undefined);
+  assert.ok(other.agents.every(({ agentId }) => agentId !== "other"));
+  assert.equal(other.agents[1].targetProviderModel, "codex/other");
 
   const preview = previewCommanderPromptRpc.output.parse(await call(previewCommanderPromptRpc.name, { roleId: " BACKEND " }));
   assert.equal(preview.presetId, "latest");
@@ -447,7 +448,7 @@ test("opening commanders discard a drift snapshot if scheduling settings change 
   const result = await pending;
   assert.match(result.appendSystemPrompt[0], /"provider":"codex\/other"/);
   assert.doesNotMatch(result.appendSystemPrompt[0], /### 待自动同步的已有子智能体/);
-  assert.match(result.appendSystemPrompt[0], /`team_get_roster`，按实时计划直接同步/);
+  assert.match(result.appendSystemPrompt[0], /`team_get_roster` 核对容量与同步计划/);
 });
 
 test("workspace state still resolves directory policy when either host lookup is unavailable", async (t) => {

@@ -40,9 +40,34 @@ test("extracts MCP structured content with the preferred members and joined Mark
   assert.deepEqual(snapshot, {
     enabled: true, presetId: "fullstack", presetName: "Full Stack", source: "agent-metadata",
     excludedByDirectory: "/excluded", agentListError: null, markdownText: text,
-    members: [{ ...member, responsibilities: "", thinkingOptionId: "", modeId: "", poolModels: [], fallbackReason: null, overriddenInSession: true }],
-    agents: [{ ...agent, syncStatus: "update-in-place", syncReason: null, targetProviderModel: "codex/model" }],
+    members: [{
+      ...member, responsibilities: "", thinkingOptionId: "", modeId: "", poolModels: [],
+      maxConcurrency: 1, runningCount: 0, idleCount: 0, availableSlots: 0,
+      fallbackReason: null, overriddenInSession: true,
+    }],
+    agents: [{
+      ...agent, agentWorkspaceId: null, cwd: null, isExternalWorktree: false,
+      syncStatus: "update-in-place", syncReason: null, targetProviderModel: "codex/model",
+    }],
   });
+});
+
+test("v1 timeline snapshots preserve role capacity and child worktree metadata", () => {
+  const capacity = { maxConcurrency: 3, runningCount: 2, idleCount: 4, availableSlots: 1 };
+  const location = { agentWorkspaceId: "worktree-2", cwd: "/project/worktree-2", isExternalWorktree: true };
+  const { embeddedSnapshot } = RosterTimelineItemDataSchema.parse({
+    callId: "call", toolName: "team_get_roster", status: "completed", phase: "complete",
+    embeddedSnapshot: {
+      ...roster, presetName: "Full Stack",
+      members: [{ ...member, ...capacity }],
+      agents: [{ ...agent, ...location }],
+    },
+  });
+  assert.ok(embeddedSnapshot);
+  const { maxConcurrency, runningCount, idleCount, availableSlots } = embeddedSnapshot.members[0];
+  assert.deepEqual({ maxConcurrency, runningCount, idleCount, availableSlots }, capacity);
+  const { agentWorkspaceId, cwd, isExternalWorktree } = embeddedSnapshot.agents[0];
+  assert.deepEqual({ agentWorkspaceId, cwd, isExternalWorktree }, location);
 });
 
 test("embedded roster parsing preserves model order and candidate settings across supported envelopes", () => {

@@ -28,6 +28,8 @@ import {
 import { TEAM_MANAGER_ICON } from "../shared/icon.ts";
 import {
   AUTO_PROVIDER,
+  getMemberMaxConcurrency,
+  MAX_MEMBER_CONCURRENCY,
   TeamMemberSchema,
   type FeatureValue,
   type MemberModelSpec,
@@ -62,6 +64,7 @@ interface MemberDraft {
   readonly roleId: Str;
   readonly name: Str;
   readonly enabled: Bool;
+  readonly maxConcurrency: number;
   readonly provider: Str;
   readonly model: Str;
   readonly thinkingOptionId: Str;
@@ -183,6 +186,7 @@ function buildInitialDraft(
       roleId: initialMember.roleId,
       name: initialMember.name,
       enabled: initialMember.enabled,
+      maxConcurrency: getMemberMaxConcurrency(initialMember),
       provider: initialMember.provider,
       model: initialMember.model,
       thinkingOptionId: initialMember.thinkingOptionId,
@@ -199,6 +203,7 @@ function buildInitialDraft(
     roleId: "",
     name: "",
     enabled: true,
+    maxConcurrency: 1,
     provider: AUTO_PROVIDER,
     model: "",
     thinkingOptionId: "",
@@ -319,6 +324,7 @@ export function MemberEditorModal({
       roleId: draft.roleId.trim() || "custom",
       name: draft.name.trim() || "Role",
       enabled: draft.enabled,
+      maxConcurrency: draft.maxConcurrency,
       provider: AUTO_PROVIDER,
       model: "",
       thinkingOptionId: draft.thinkingOptionId.trim(),
@@ -335,6 +341,7 @@ export function MemberEditorModal({
     draft.roleId,
     draft.name,
     draft.enabled,
+    draft.maxConcurrency,
     draft.thinkingOptionId,
     providers,
   ]);
@@ -505,6 +512,21 @@ export function MemberEditorModal({
     }
     return list;
   }, [selectedProviderEntry, activeSlot.modeId, locale, t]);
+
+  const maxConcurrencyOptions = useMemo(
+    () =>
+      Array.from({ length: MAX_MEMBER_CONCURRENCY }, (_, index) => {
+        const count = index + 1;
+        return {
+          value: String(count),
+          label:
+            count === 1
+              ? t("memberModal.maxConcurrencySingleOption")
+              : t("memberModal.maxConcurrencyParallelOption", { count }),
+        };
+      }),
+    [t],
+  );
 
   const handleProviderChange = useCallback(
     (nextProvider: Str) => {
@@ -762,6 +784,7 @@ export function MemberEditorModal({
       roleId: trimmedRoleId,
       name: trimmedName,
       enabled: draft.enabled,
+      maxConcurrency: draft.maxConcurrency,
       provider: trimmedProvider,
       model: isAuto ? "" : trimmedModel,
       thinkingOptionId: draft.thinkingOptionId.trim(),
@@ -1178,6 +1201,22 @@ export function MemberEditorModal({
               onValueChange={(enabled) =>
                 setDraft((current) => ({ ...current, enabled }))
               }
+            />
+
+            <SettingsSelect<Str>
+              label={t("memberModal.maxConcurrencyLabel")}
+              hint={t("memberModal.maxConcurrencyHint")}
+              value={String(draft.maxConcurrency)}
+              options={maxConcurrencyOptions}
+              onValueChange={(value) => {
+                const parsed = Number.parseInt(value, 10);
+                setDraft((current) => ({
+                  ...current,
+                  maxConcurrency: getMemberMaxConcurrency({
+                    maxConcurrency: parsed,
+                  }),
+                }));
+              }}
             />
           </SettingsCard>
 

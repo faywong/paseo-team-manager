@@ -77,4 +77,29 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       );
     }
   });
+
+  it("includes all v0.5.0 concurrency, slot summary, and worktree keys in both locales", () => {
+    const requiredKeys = [
+      "settings.members.parallelBadge",
+      "memberModal.maxConcurrencyLabel",
+      "memberModal.maxConcurrencyHint",
+      "memberModal.maxConcurrencySingleOption",
+      "memberModal.maxConcurrencyParallelOption",
+      "panel.parallelBadge",
+      "panel.slotSummaryBadge",
+      "panel.roleGroupSlots",
+      "panel.worktreeBadge",
+      "panel.worktreePathLabel",
+      "rosterTimeline.snapshotSummaryRunning",
+      "rosterTimeline.snapshotSummaryRunningWithDrift",
+      "rosterTimeline.parallelBadge",
+      "rosterTimeline.slotSummaryBadge",
+      "rosterTimeline.worktreeBadge",
+      "rosterTimeline.worktreePathLabel",
+    ];
+    for (const key of requiredKeys) {
+      assert.ok(en.has(key), `Missing key in en.json: ${key}`);
+      assert.ok(zhCN.has(key), `Missing key in zh-CN.json: ${key}`);
+    }
+  });
 });

@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { findSvgIconProblem } from "@getpaseo/plugin";
 import { resolvePresetMembers } from "../../shared/catalog-defaults.ts";
-import type { ProviderCatalogEntry } from "../../shared/contracts.ts";
+import type {
+  ProviderCatalogEntry,
+  WorkspaceTeamAgent,
+} from "../../shared/contracts.ts";
 import { TEAM_MANAGER_ICON } from "../../shared/icon.ts";
 import {
   AUTO_PROVIDER,
@@ -20,6 +23,7 @@ import {
   buildModelSpecPills,
   COMPOSER_AUTO_VALUE,
   COMPOSER_OFF_VALUE,
+  computeRoleSlotCounts,
   createNewPreset,
   decodeComposerPresetId,
   deleteMember,
@@ -29,9 +33,12 @@ import {
   findNextCandidateSpec,
   formatMemberSummary,
   formatSessionOverrideTarget,
+  formatWorktreeShortPath,
+  groupPanelSubagents,
   hasDuplicatePoolModel,
   hasExcludedDirectory,
   inspectManualPoolAvailability,
+  isBusyAgentStatus,
   isDarkSurfaceColor,
   isValidRoleId,
   localizeModeLabel,
@@ -495,15 +502,16 @@ describe("brand SVG icon and host auto-match helpers", () => {
 
   it("locks auto/fallback members to host defaults, applies single fallback, and resets all to auto", () => {
     const defaultPreset = DEFAULT_TEAM_SETTINGS.presets[0];
-    assert.equal(defaultPreset.members.length, 6);
+    assert.equal(defaultPreset.members.length, 7);
     const { preset: locked, lockedCount } = lockPresetMembersToHost(
       defaultPreset,
       sampleCatalog,
     );
-    assert.equal(lockedCount, 6);
+    assert.equal(lockedCount, 7);
     const lockedBackend = locked.members.find((m) => m.roleId === "backend");
     const lockedFrontend = locked.members.find((m) => m.roleId === "frontend");
     const lockedAdvisor = locked.members.find((m) => m.roleId === "advisor");
+    const lockedDevops = locked.members.find((m) => m.roleId === "devops");
     assert.equal(lockedBackend?.provider, "codex");
     assert.equal(lockedBackend?.model, "auto/gpt-6.2-sol");
     assert.equal(lockedBackend?.thinkingOptionId, "xhigh");
@@ -517,6 +525,13 @@ describe("brand SVG icon and host auto-match helpers", () => {
     assert.equal(lockedAdvisor?.model, "gemini-4-neon");
     assert.equal(lockedAdvisor?.thinkingOptionId, "xhigh");
     assert.equal(lockedAdvisor?.modeId, "");
+    assert.equal(lockedDevops?.enabled, true);
+    assert.equal(lockedDevops?.maxConcurrency, 1);
+    assert.equal(lockedDevops?.provider, "codex");
+    assert.equal(lockedDevops?.model, "auto/gpt-6.2-sol");
+    assert.equal(lockedDevops?.thinkingOptionId, "xhigh");
+    assert.equal(lockedDevops?.modeId, "");
+    assert.deepEqual(lockedDevops?.features, { service_tier: "default" });
 
     // Explicit same-provider modeId is preserved when locking host defaults
     const withExplicitMode = upsertMember(locked, {
@@ -552,6 +567,9 @@ describe("brand SVG icon and host auto-match helpers", () => {
       assert.equal(member.modeId, "");
       assert.deepEqual(member.features, {});
     }
+    const autoDevops = allAuto.members.find((m) => m.roleId === "devops");
+    assert.equal(autoDevops?.enabled, true);
+    assert.equal(autoDevops?.maxConcurrency, 1);
   });
 
   it("formats and removes session-scoped member overrides cleanly", () => {
@@ -1095,7 +1113,7 @@ describe("semantic model spec pills and model pool helpers", () => {
       defaultPreset,
       dualPoolCatalog,
     );
-    assert.equal(lockedCount, 6);
+    assert.equal(lockedCount, 7);
     assert.equal(TeamPresetSchema.safeParse(locked).success, true);
 
     const lockedAdvisor = locked.members.find((m) => m.roleId === "advisor");
@@ -1114,6 +1132,16 @@ describe("semantic model spec pills and model pool helpers", () => {
       },
     ]);
 
+    const lockedDevops = locked.members.find((m) => m.roleId === "devops");
+    assert.ok(lockedDevops);
+    assert.equal(lockedDevops.enabled, true);
+    assert.equal(lockedDevops.maxConcurrency, 1);
+    assert.equal(lockedDevops.provider, "codex");
+    assert.equal(lockedDevops.model, "auto/gpt-6.2-sol");
+    assert.equal(lockedDevops.thinkingOptionId, "xhigh");
+    assert.equal(lockedDevops.modeId, "");
+    assert.deepEqual(lockedDevops.features, { service_tier: "default" });
+
     // Duplicating a preset with a multi-model pool deep-copies candidate features
     const duplicated = duplicatePreset([locked], locked.id, "Copy");
     assert.ok(duplicated);
@@ -1123,6 +1151,9 @@ describe("semantic model spec pills and model pool helpers", () => {
       dupAdvisor?.additionalModels?.[0]?.features,
       lockedAdvisor.additionalModels?.[0]?.features,
     );
+    const dupDevops = duplicated.created.members.find((m) => m.roleId === "devops");
+    assert.equal(dupDevops?.enabled, true);
+    assert.equal(dupDevops?.maxConcurrency, 1);
 
     // Resetting all members to auto MUST clear additionalModels to pass v4 schema validation
     const allAuto = setAllPresetMembersAuto(locked);
@@ -1132,5 +1163,340 @@ describe("semantic model spec pills and model pool helpers", () => {
       assert.equal(member.provider, AUTO_PROVIDER);
       assert.deepEqual(member.additionalModels, []);
     }
+    const autoDevops = allAuto.members.find((m) => m.roleId === "devops");
+    assert.equal(autoDevops?.enabled, true);
+    assert.equal(autoDevops?.maxConcurrency, 1);
+  });
+});
+
+describe("concurrency preservation, slot counting, subagent grouping, and worktree paths", () => {
+  const sampleCatalog: ProviderCatalogEntry[] = [
+    {
+      provider: "codex",
+      label: "Codex",
+      enabled: true,
+      status: "ready",
+      defaultModeId: "auto",
+      modes: [{ id: "auto", label: "Auto" }],
+      models: [
+        {
+          id: "auto/gpt-6.2-sol",
+          label: "GPT-6.2 Sol",
+          isDefault: true,
+          thinkingOptions: [{ id: "xhigh", label: "Extra High" }],
+        },
+      ],
+      controls: [],
+    },
+  ];
+
+  function makeAgent(
+    overrides: Partial<WorkspaceTeamAgent> & { agentId: string },
+  ): WorkspaceTeamAgent {
+    return {
+      title: null,
+      roleId: null,
+      presetId: "default-fullstack",
+      parentAgentId: null,
+      provider: "codex",
+      model: "auto/gpt-6.2-sol",
+      modeId: null,
+      thinkingOptionId: "xhigh",
+      status: "idle",
+      agentWorkspaceId: "ws-main",
+      cwd: "/Users/dev/project",
+      isExternalWorktree: false,
+      isCommander: false,
+      background: false,
+      updatedAt: "2026-05-01T10:00:00.000Z",
+      ...overrides,
+    };
+  }
+
+  it("preserves maxConcurrency across duplicatePreset, lockPresetMembersToHost, setAllPresetMembersAuto, applyResolvedFallbackToMember, and upsertMember", () => {
+    const basePreset = DEFAULT_TEAM_SETTINGS.presets[0];
+    const withCustomCapacity = upsertMember(basePreset, {
+      ...basePreset.members.find((m) => m.roleId === "backend")!,
+      maxConcurrency: 4,
+    });
+    assert.equal(
+      withCustomCapacity.members.find((m) => m.roleId === "backend")?.maxConcurrency,
+      4,
+    );
+    assert.equal(
+      withCustomCapacity.members.find((m) => m.roleId === "explorer")?.maxConcurrency,
+      3,
+    );
+    assert.equal(
+      withCustomCapacity.members.find((m) => m.roleId === "devops")?.enabled,
+      true,
+    );
+    assert.equal(
+      withCustomCapacity.members.find((m) => m.roleId === "devops")?.maxConcurrency,
+      1,
+    );
+
+    const dup = duplicatePreset([withCustomCapacity], withCustomCapacity.id, "Copy");
+    assert.ok(dup);
+    assert.equal(
+      dup.created.members.find((m) => m.roleId === "backend")?.maxConcurrency,
+      4,
+    );
+    assert.equal(
+      dup.created.members.find((m) => m.roleId === "explorer")?.maxConcurrency,
+      3,
+    );
+    assert.equal(
+      dup.created.members.find((m) => m.roleId === "devops")?.enabled,
+      true,
+    );
+    assert.equal(
+      dup.created.members.find((m) => m.roleId === "devops")?.maxConcurrency,
+      1,
+    );
+
+    const { preset: locked } = lockPresetMembersToHost(withCustomCapacity, sampleCatalog);
+    assert.equal(
+      locked.members.find((m) => m.roleId === "backend")?.maxConcurrency,
+      4,
+    );
+    assert.equal(
+      locked.members.find((m) => m.roleId === "explorer")?.maxConcurrency,
+      3,
+    );
+    assert.equal(
+      locked.members.find((m) => m.roleId === "devops")?.enabled,
+      true,
+    );
+    assert.equal(
+      locked.members.find((m) => m.roleId === "devops")?.maxConcurrency,
+      1,
+    );
+
+    const withUnavailable = upsertMember(locked, {
+      ...locked.members.find((m) => m.roleId === "backend")!,
+      provider: "missing-provider",
+      model: "missing-model",
+      maxConcurrency: 5,
+    });
+    const { resolved } = resolvePresetMembers(withUnavailable, sampleCatalog);
+    const fallbackItem = resolved.find((item) => item.configured.roleId === "backend");
+    assert.equal(fallbackItem?.status, "fallback-host");
+    const afterFallback = applyResolvedFallbackToMember(withUnavailable, fallbackItem!);
+    assert.equal(
+      afterFallback.members.find((m) => m.roleId === "backend")?.maxConcurrency,
+      5,
+    );
+
+    const allAuto = setAllPresetMembersAuto(afterFallback);
+    assert.equal(
+      allAuto.members.find((m) => m.roleId === "backend")?.maxConcurrency,
+      5,
+    );
+    assert.equal(
+      allAuto.members.find((m) => m.roleId === "explorer")?.maxConcurrency,
+      3,
+    );
+    assert.equal(
+      allAuto.members.find((m) => m.roleId === "devops")?.enabled,
+      true,
+    );
+    assert.equal(
+      allAuto.members.find((m) => m.roleId === "devops")?.maxConcurrency,
+      1,
+    );
+  });
+
+  it("identifies busy agent statuses and aggregates role slot counts with optional commander filter", () => {
+    assert.equal(isBusyAgentStatus("running"), true);
+    assert.equal(isBusyAgentStatus("initializing"), true);
+    assert.equal(isBusyAgentStatus("idle"), false);
+    assert.equal(isBusyAgentStatus("error"), false);
+    assert.equal(isBusyAgentStatus("closed"), false);
+
+    const agents: WorkspaceTeamAgent[] = [
+      makeAgent({ agentId: "cmd-1", isCommander: true, status: "running" }),
+      makeAgent({ agentId: "cmd-2", isCommander: true, status: "idle" }),
+      makeAgent({
+        agentId: "be-1",
+        roleId: "Backend",
+        parentAgentId: "cmd-1",
+        status: "running",
+      }),
+      makeAgent({
+        agentId: "be-2",
+        roleId: "backend",
+        parentAgentId: "cmd-1",
+        status: "initializing",
+      }),
+      makeAgent({
+        agentId: "be-3",
+        roleId: "backend",
+        parentAgentId: "cmd-1",
+        status: "idle",
+      }),
+      makeAgent({
+        agentId: "be-err",
+        roleId: "backend",
+        parentAgentId: "cmd-1",
+        status: "error",
+      }),
+      makeAgent({
+        agentId: "be-closed",
+        roleId: "backend",
+        parentAgentId: "cmd-1",
+        status: "closed",
+      }),
+      makeAgent({
+        agentId: "be-bg",
+        roleId: "backend",
+        parentAgentId: "cmd-1",
+        status: "running",
+        background: true,
+      }),
+      makeAgent({
+        agentId: "be-other-cmd",
+        roleId: "backend",
+        parentAgentId: "cmd-2",
+        status: "running",
+      }),
+      makeAgent({
+        agentId: "fe-1",
+        roleId: "frontend",
+        parentAgentId: "cmd-1",
+        status: "idle",
+      }),
+      makeAgent({
+        agentId: "unroled",
+        roleId: null,
+        parentAgentId: "cmd-1",
+        status: "running",
+      }),
+    ];
+
+    assert.deepEqual(computeRoleSlotCounts(agents, "cmd-1"), {
+      backend: { runningCount: 2, idleCount: 1, totalActiveCount: 4 },
+      frontend: { runningCount: 0, idleCount: 1, totalActiveCount: 1 },
+    });
+
+    assert.deepEqual(computeRoleSlotCounts(agents), {
+      backend: { runningCount: 3, idleCount: 1, totalActiveCount: 5 },
+      frontend: { runningCount: 0, idleCount: 1, totalActiveCount: 1 },
+    });
+  });
+
+  it("pins commanders on top, groups multi-instance roles with status/time order, and keeps single-instance roles flat", () => {
+    const agents: WorkspaceTeamAgent[] = [
+      makeAgent({
+        agentId: "fe-solo",
+        roleId: "frontend",
+        parentAgentId: "cmd-1",
+        status: "idle",
+        updatedAt: "2026-05-01T10:05:00.000Z",
+      }),
+      makeAgent({
+        agentId: "be-closed",
+        roleId: "backend",
+        parentAgentId: "cmd-1",
+        status: "closed",
+        updatedAt: "2026-05-01T10:09:00.000Z",
+      }),
+      makeAgent({
+        agentId: "be-idle-old",
+        roleId: "backend",
+        parentAgentId: "cmd-1",
+        status: "idle",
+        updatedAt: "2026-05-01T10:01:00.000Z",
+      }),
+      makeAgent({
+        agentId: "be-init-new",
+        roleId: "Backend",
+        parentAgentId: "cmd-1",
+        status: "initializing",
+        updatedAt: "2026-05-01T10:08:00.000Z",
+      }),
+      makeAgent({
+        agentId: "be-run-older",
+        roleId: "backend",
+        parentAgentId: "cmd-1",
+        status: "running",
+        updatedAt: "2026-05-01T10:06:00.000Z",
+      }),
+      makeAgent({
+        agentId: "be-error",
+        roleId: "backend",
+        parentAgentId: "cmd-1",
+        status: "error",
+        updatedAt: "2026-05-01T10:07:00.000Z",
+      }),
+      makeAgent({
+        agentId: "cmd-1",
+        isCommander: true,
+        status: "idle",
+        updatedAt: "2026-05-01T10:00:00.000Z",
+      }),
+      makeAgent({
+        agentId: "bg-helper",
+        roleId: "explorer",
+        parentAgentId: "cmd-1",
+        status: "running",
+        background: true,
+        updatedAt: "2026-05-01T10:10:00.000Z",
+      }),
+    ];
+
+    const grouped = groupPanelSubagents(agents);
+    assert.equal(grouped.length, 4);
+
+    // 1. Commander pinned at top
+    assert.equal(grouped[0].kind, "agent");
+    if (grouped[0].kind === "agent") {
+      assert.equal(grouped[0].agent.agentId, "cmd-1");
+    }
+
+    // 2. Multi-instance backend group (lead is busy -> before idle frontend)
+    assert.equal(grouped[1].kind, "role-group");
+    if (grouped[1].kind === "role-group") {
+      assert.equal(grouped[1].roleId, "backend");
+      assert.equal(grouped[1].runningCount, 2);
+      assert.equal(grouped[1].idleCount, 1);
+      assert.deepEqual(
+        grouped[1].agents.map((a) => a.agentId),
+        ["be-init-new", "be-run-older", "be-idle-old", "be-error", "be-closed"],
+      );
+    }
+
+    // 3. Single-instance frontend stays flat
+    assert.equal(grouped[2].kind, "agent");
+    if (grouped[2].kind === "agent") {
+      assert.equal(grouped[2].agent.agentId, "fe-solo");
+    }
+
+    // 4. Background helper stays flat at bottom
+    assert.equal(grouped[3].kind, "agent");
+    if (grouped[3].kind === "agent") {
+      assert.equal(grouped[3].agent.agentId, "bg-helper");
+    }
+  });
+
+  it("extracts compact tail directory names from worktree paths with safe fallbacks", () => {
+    assert.equal(
+      formatWorktreeShortPath("/Users/alex/.paseo/worktrees/wt-backend-2"),
+      "wt-backend-2",
+    );
+    assert.equal(
+      formatWorktreeShortPath("/Users/alex/.paseo/worktrees/wt-fe-1///"),
+      "wt-fe-1",
+    );
+    assert.equal(
+      formatWorktreeShortPath("C:\\Users\\alex\\worktrees\\wt-win-3\\"),
+      "wt-win-3",
+    );
+    assert.equal(formatWorktreeShortPath("wt-relative"), "wt-relative");
+    assert.equal(formatWorktreeShortPath("/"), "/");
+    assert.equal(formatWorktreeShortPath("", "ws-wt-fallback"), "ws-wt-fallback");
+    assert.equal(formatWorktreeShortPath(null, "ws-wt-9"), "ws-wt-9");
+    assert.equal(formatWorktreeShortPath(undefined, "  "), null);
+    assert.equal(formatWorktreeShortPath(null, null), null);
   });
 });

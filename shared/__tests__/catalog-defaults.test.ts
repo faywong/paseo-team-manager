@@ -176,6 +176,40 @@ test("the default roles resolve across Magpie Codex and Antigravity", () => {
   assert.doesNotMatch(serialized, /astra|fable|gemini-3\.8-flash|claude/i);
 });
 
+test("DevOps and its aliases prefer Codex Sol with xhigh and inherit the host mode", () => {
+  const [,,, devops] = createDefaultPresets()[0].members;
+  const hostCodex = {
+    ...codex, models: codex.models.map((model) => ({ ...model, isDefault: model.id === "gpt-5.4" })),
+  };
+  const providers = [antigravity, claude, hostCodex];
+  const expected = {
+    provider: "codex", model: "auto/gpt-6.2-sol", thinkingOptionId: "xhigh", modeId: "", features: { service_tier: "default" },
+  };
+  for (const roleId of ["devops", " OPS ", "deploy", "sre", "release", "infra"]) {
+    const result = resolveTeamMember({ ...devops, roleId, modeId: "full-access" }, providers);
+    assert.equal(result.status, "auto-matched");
+    assert.deepEqual(result.resolvedPool, [expected]);
+    assert.deepEqual(getMemberModelSpecs(result.member), [expected]);
+  }
+  assert.deepEqual(resolveRoleFromCatalog("devops", [{ ...hostCodex, controls: [] }]), { ...expected, features: {} });
+});
+
+test("without ready Codex, DevOps falls back to affordable Claude or Antigravity models", () => {
+  const claudeFable = { id: "claude-fable", label: "Fable", isDefault: true, thinkingOptions: [thinking("xhigh")] };
+  const geminiAstra = { id: "gemini-astra", label: "Astra", isDefault: true, thinkingOptions: [thinking("xhigh")] };
+  const hostClaude = { ...claude, models: [claudeFable, ...claude.models.map((model) => ({ ...model, isDefault: false }))] };
+  const hostAntigravity = { ...antigravity, models: [geminiAstra, ...antigravity.models.map((model) => ({ ...model, isDefault: false }))] };
+  assert.deepEqual(resolveRoleFromCatalog("devops", [hostAntigravity, hostClaude]), {
+    provider: "claude", model: "claude-sonnet", thinkingOptionId: "high", modeId: "", features: {},
+  });
+  assert.deepEqual(resolveRoleFromCatalog("devops", [hostAntigravity, { ...hostClaude, models: [claudeFable] }]), {
+    provider: "antigravity", model: "gemini-4-neon", thinkingOptionId: "xhigh", modeId: "", features: {},
+  });
+  assert.equal(resolveRoleFromCatalog("devops", [
+    { ...hostClaude, models: [claudeFable] }, { ...hostAntigravity, models: [geminiAstra] },
+  ]), null);
+});
+
 test("the advisor and its aliases resolve the ordered default pool with independent settings", () => {
   const advisor = createDefaultPresets()[0].members[2];
   const pool = [
@@ -253,7 +287,7 @@ test("native Codex without Magpie gets its real default model and no unsupported
 test("a pure Claude host resolves every default role with catalog-supported options", () => {
   const [preset] = createDefaultPresets();
   const { resolved } = resolvePresetMembers(preset, [claude]);
-  assert.equal(resolved.length, 6);
+  assert.equal(resolved.length, 7);
   for (const item of resolved) {
     assert.equal(item.member.provider, "claude");
     assert.ok(item.member.model.startsWith("claude-"));

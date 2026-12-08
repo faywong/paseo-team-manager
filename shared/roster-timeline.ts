@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { FeatureValueSchema } from "./settings.ts";
+import { FeatureValueSchema, MAX_MEMBER_CONCURRENCY } from "./settings.ts";
 
 export const ROSTER_TIMELINE_KIND = "team-roster-call";
 export const ROSTER_TIMELINE_VERSION = 1;
@@ -31,6 +31,10 @@ export const RosterSnapshotMemberSchema = z.object({
   thinkingOptionId: z.string().default(""),
   modeId: z.string().default(""),
   poolModels: z.array(ResolvedModelSpecSchema).default([]),
+  maxConcurrency: z.number().int().min(1).max(MAX_MEMBER_CONCURRENCY).default(1),
+  runningCount: z.number().int().min(0).default(0),
+  idleCount: z.number().int().min(0).default(0),
+  availableSlots: z.number().int().min(0).default(0),
   fallbackReason: z.string().nullable().default(null),
   overriddenInSession: z.boolean().default(false),
 });
@@ -41,6 +45,9 @@ export const RosterSnapshotAgentSchema = z.object({
   provider: z.string(),
   model: z.string().nullable(),
   status: z.string(),
+  agentWorkspaceId: z.string().nullable().default(null),
+  cwd: z.string().nullable().default(null),
+  isExternalWorktree: z.boolean().default(false),
   syncStatus: AgentSyncStatusSchema.nullable().default(null),
   syncReason: z.string().nullable().default(null),
   targetProviderModel: z.string().nullable().default(null),
@@ -69,12 +76,15 @@ export const RosterTimelineItemDataSchema = z.object({
 export type RosterCallSource = z.infer<typeof RosterCallSourceSchema>;
 export type ResolvedModelSpec = z.infer<typeof ResolvedModelSpecSchema>;
 type ParsedRosterSnapshotMember = z.infer<typeof RosterSnapshotMemberSchema>;
+type ParsedRosterSnapshotAgent = z.infer<typeof RosterSnapshotAgentSchema>;
 type ParsedRosterSnapshot = z.infer<typeof RosterSnapshotSchema>;
 type ParsedRosterTimelineItemData = z.infer<typeof RosterTimelineItemDataSchema>;
-// Legacy snapshots are accepted at the timeline boundary; parsed snapshots always contain the pool.
-export type RosterSnapshotMember = Omit<ParsedRosterSnapshotMember, "poolModels"> & { poolModels?: ResolvedModelSpec[] };
-export type RosterSnapshotAgent = z.infer<typeof RosterSnapshotAgentSchema>;
-export type RosterSnapshot = Omit<ParsedRosterSnapshot, "members"> & { members: RosterSnapshotMember[] };
+type MemberDefaultFields = "poolModels" | "maxConcurrency" | "runningCount" | "idleCount" | "availableSlots";
+type AgentLocationFields = "agentWorkspaceId" | "cwd" | "isExternalWorktree";
+// Legacy snapshots can be constructed without these fields; schema parsing supplies the defaults.
+export type RosterSnapshotMember = Omit<ParsedRosterSnapshotMember, MemberDefaultFields> & Partial<Pick<ParsedRosterSnapshotMember, MemberDefaultFields>>;
+export type RosterSnapshotAgent = Omit<ParsedRosterSnapshotAgent, AgentLocationFields> & Partial<Pick<ParsedRosterSnapshotAgent, AgentLocationFields>>;
+export type RosterSnapshot = Omit<ParsedRosterSnapshot, "members" | "agents"> & { members: RosterSnapshotMember[]; agents: RosterSnapshotAgent[] };
 export type RosterTimelineItemData = Omit<ParsedRosterTimelineItemData, "embeddedSnapshot"> & { embeddedSnapshot: RosterSnapshot | null };
 
 export function isRosterToolName(name: string): boolean {

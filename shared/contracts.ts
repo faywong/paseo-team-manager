@@ -4,7 +4,7 @@ import {
   AgentSyncStatusSchema, EffectiveDecisionSourceSchema, MemberResolutionStatusSchema,
   ResolvedModelSpecSchema, RosterCallSourceSchema, RosterSnapshotSchema,
 } from "./roster-timeline.ts";
-import { FeatureValueSchema, SessionMemberOverridesMapSchema, TeamPresetSchema } from "./settings.ts";
+import { FeatureValueSchema, MAX_MEMBER_CONCURRENCY, SessionMemberOverridesMapSchema, TeamPresetSchema } from "./settings.ts";
 
 export { AgentSyncStatusSchema, EffectiveDecisionSourceSchema, MemberResolutionStatusSchema, ResolvedModelSpecSchema };
 export type { ResolvedModelSpec } from "./roster-timeline.ts";
@@ -52,6 +52,7 @@ export const ResolvedMemberSummarySchema = z.object({
   modeId: z.string(),
   features: z.record(z.string(), FeatureValueSchema),
   poolModels: z.array(ResolvedModelSpecSchema).default([]),
+  maxConcurrency: z.number().int().min(1).max(MAX_MEMBER_CONCURRENCY).default(1),
   fallbackReason: z.string().nullable(),
   overriddenInSession: z.boolean().default(false),
 });
@@ -77,6 +78,9 @@ export const WorkspaceTeamAgentSchema = z.object({
   modeId: z.string().nullable(),
   thinkingOptionId: z.string().nullable(),
   status: z.string(),
+  agentWorkspaceId: z.string().nullable().default(null),
+  cwd: z.string().nullable().default(null),
+  isExternalWorktree: z.boolean().default(false),
   isCommander: z.boolean(),
   background: z.boolean(),
   updatedAt: z.string(),
@@ -185,7 +189,9 @@ export type ProviderCatalogEntry = z.infer<typeof ProviderCatalogEntrySchema>;
 export type MemberResolutionStatus = z.infer<typeof MemberResolutionStatusSchema>;
 export type AgentSyncStatus = z.infer<typeof AgentSyncStatusSchema>;
 export type ResolvedMemberSummary = z.infer<typeof ResolvedMemberSummarySchema>;
-export type WorkspaceTeamAgent = z.infer<typeof WorkspaceTeamAgentSchema>;
+type ParsedWorkspaceTeamAgent = z.infer<typeof WorkspaceTeamAgentSchema>;
+type AgentLocationFields = "agentWorkspaceId" | "cwd" | "isExternalWorktree";
+export type WorkspaceTeamAgent = Omit<ParsedWorkspaceTeamAgent, AgentLocationFields> & Partial<Pick<ParsedWorkspaceTeamAgent, AgentLocationFields>>;
 export type ProviderCatalogInput = z.infer<typeof providerCatalogInputSchema>;
 export type ProviderCatalogOutput = z.infer<typeof providerCatalogOutputSchema>;
 export type ProviderControlsInput = z.infer<typeof providerControlsInputSchema>;
