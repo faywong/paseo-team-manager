@@ -502,15 +502,16 @@ describe("brand SVG icon and host auto-match helpers", () => {
 
   it("locks auto/fallback members to host defaults, applies single fallback, and resets all to auto", () => {
     const defaultPreset = DEFAULT_TEAM_SETTINGS.presets[0];
-    assert.equal(defaultPreset.members.length, 6);
+    assert.equal(defaultPreset.members.length, 7);
     const { preset: locked, lockedCount } = lockPresetMembersToHost(
       defaultPreset,
       sampleCatalog,
     );
-    assert.equal(lockedCount, 6);
+    assert.equal(lockedCount, 7);
     const lockedBackend = locked.members.find((m) => m.roleId === "backend");
     const lockedFrontend = locked.members.find((m) => m.roleId === "frontend");
     const lockedAdvisor = locked.members.find((m) => m.roleId === "advisor");
+    const lockedDevops = locked.members.find((m) => m.roleId === "devops");
     assert.equal(lockedBackend?.provider, "codex");
     assert.equal(lockedBackend?.model, "auto/gpt-6.2-sol");
     assert.equal(lockedBackend?.thinkingOptionId, "xhigh");
@@ -524,6 +525,13 @@ describe("brand SVG icon and host auto-match helpers", () => {
     assert.equal(lockedAdvisor?.model, "gemini-4-neon");
     assert.equal(lockedAdvisor?.thinkingOptionId, "xhigh");
     assert.equal(lockedAdvisor?.modeId, "");
+    assert.equal(lockedDevops?.enabled, true);
+    assert.equal(lockedDevops?.maxConcurrency, 1);
+    assert.equal(lockedDevops?.provider, "codex");
+    assert.equal(lockedDevops?.model, "auto/gpt-6.2-sol");
+    assert.equal(lockedDevops?.thinkingOptionId, "xhigh");
+    assert.equal(lockedDevops?.modeId, "");
+    assert.deepEqual(lockedDevops?.features, { service_tier: "default" });
 
     // Explicit same-provider modeId is preserved when locking host defaults
     const withExplicitMode = upsertMember(locked, {
@@ -559,6 +567,9 @@ describe("brand SVG icon and host auto-match helpers", () => {
       assert.equal(member.modeId, "");
       assert.deepEqual(member.features, {});
     }
+    const autoDevops = allAuto.members.find((m) => m.roleId === "devops");
+    assert.equal(autoDevops?.enabled, true);
+    assert.equal(autoDevops?.maxConcurrency, 1);
   });
 
   it("formats and removes session-scoped member overrides cleanly", () => {
@@ -1102,7 +1113,7 @@ describe("semantic model spec pills and model pool helpers", () => {
       defaultPreset,
       dualPoolCatalog,
     );
-    assert.equal(lockedCount, 6);
+    assert.equal(lockedCount, 7);
     assert.equal(TeamPresetSchema.safeParse(locked).success, true);
 
     const lockedAdvisor = locked.members.find((m) => m.roleId === "advisor");
@@ -1121,6 +1132,16 @@ describe("semantic model spec pills and model pool helpers", () => {
       },
     ]);
 
+    const lockedDevops = locked.members.find((m) => m.roleId === "devops");
+    assert.ok(lockedDevops);
+    assert.equal(lockedDevops.enabled, true);
+    assert.equal(lockedDevops.maxConcurrency, 1);
+    assert.equal(lockedDevops.provider, "codex");
+    assert.equal(lockedDevops.model, "auto/gpt-6.2-sol");
+    assert.equal(lockedDevops.thinkingOptionId, "xhigh");
+    assert.equal(lockedDevops.modeId, "");
+    assert.deepEqual(lockedDevops.features, { service_tier: "default" });
+
     // Duplicating a preset with a multi-model pool deep-copies candidate features
     const duplicated = duplicatePreset([locked], locked.id, "Copy");
     assert.ok(duplicated);
@@ -1130,6 +1151,9 @@ describe("semantic model spec pills and model pool helpers", () => {
       dupAdvisor?.additionalModels?.[0]?.features,
       lockedAdvisor.additionalModels?.[0]?.features,
     );
+    const dupDevops = duplicated.created.members.find((m) => m.roleId === "devops");
+    assert.equal(dupDevops?.enabled, true);
+    assert.equal(dupDevops?.maxConcurrency, 1);
 
     // Resetting all members to auto MUST clear additionalModels to pass v4 schema validation
     const allAuto = setAllPresetMembersAuto(locked);
@@ -1139,6 +1163,9 @@ describe("semantic model spec pills and model pool helpers", () => {
       assert.equal(member.provider, AUTO_PROVIDER);
       assert.deepEqual(member.additionalModels, []);
     }
+    const autoDevops = allAuto.members.find((m) => m.roleId === "devops");
+    assert.equal(autoDevops?.enabled, true);
+    assert.equal(autoDevops?.maxConcurrency, 1);
   });
 });
 
@@ -1200,6 +1227,14 @@ describe("concurrency preservation, slot counting, subagent grouping, and worktr
       withCustomCapacity.members.find((m) => m.roleId === "explorer")?.maxConcurrency,
       3,
     );
+    assert.equal(
+      withCustomCapacity.members.find((m) => m.roleId === "devops")?.enabled,
+      true,
+    );
+    assert.equal(
+      withCustomCapacity.members.find((m) => m.roleId === "devops")?.maxConcurrency,
+      1,
+    );
 
     const dup = duplicatePreset([withCustomCapacity], withCustomCapacity.id, "Copy");
     assert.ok(dup);
@@ -1211,6 +1246,14 @@ describe("concurrency preservation, slot counting, subagent grouping, and worktr
       dup.created.members.find((m) => m.roleId === "explorer")?.maxConcurrency,
       3,
     );
+    assert.equal(
+      dup.created.members.find((m) => m.roleId === "devops")?.enabled,
+      true,
+    );
+    assert.equal(
+      dup.created.members.find((m) => m.roleId === "devops")?.maxConcurrency,
+      1,
+    );
 
     const { preset: locked } = lockPresetMembersToHost(withCustomCapacity, sampleCatalog);
     assert.equal(
@@ -1220,6 +1263,14 @@ describe("concurrency preservation, slot counting, subagent grouping, and worktr
     assert.equal(
       locked.members.find((m) => m.roleId === "explorer")?.maxConcurrency,
       3,
+    );
+    assert.equal(
+      locked.members.find((m) => m.roleId === "devops")?.enabled,
+      true,
+    );
+    assert.equal(
+      locked.members.find((m) => m.roleId === "devops")?.maxConcurrency,
+      1,
     );
 
     const withUnavailable = upsertMember(locked, {
@@ -1245,6 +1296,14 @@ describe("concurrency preservation, slot counting, subagent grouping, and worktr
     assert.equal(
       allAuto.members.find((m) => m.roleId === "explorer")?.maxConcurrency,
       3,
+    );
+    assert.equal(
+      allAuto.members.find((m) => m.roleId === "devops")?.enabled,
+      true,
+    );
+    assert.equal(
+      allAuto.members.find((m) => m.roleId === "devops")?.maxConcurrency,
+      1,
     );
   });
 

@@ -84,7 +84,7 @@ export function buildCommanderPrompt({ preset, cwd, workspaceId, resolvedMembers
     const member = resolved.member;
     const params = buildMemberCreateAgentParams(member, preset.id, resolved.status);
     const maxConcurrency = getMemberMaxConcurrency(member);
-    lines.push("", `#### ${member.name}（\`${member.roleId}\`）${maxConcurrency > 1 ? ` · 最大并行 ${maxConcurrency}` : ""}`);
+    lines.push("", `#### ${member.name}（\`${member.roleId}\`） · 最大并行 ${maxConcurrency}`);
     if (member.responsibilities.trim()) lines.push(member.responsibilities.trim());
     if (resolved.fallbackReason) lines.push(`> ${resolved.status} · ${resolved.fallbackReason}`);
     if (Object.hasOwn(sessionMemberOverrides, member.roleId.toLowerCase())) {
@@ -115,7 +115,7 @@ export function buildCommanderPrompt({ preset, cwd, workspaceId, resolvedMembers
       const description = member.responsibilities.trim();
       const override = Object.hasOwn(sessionMemberOverrides, member.roleId.toLowerCase()) ? " · 当前会话模型覆盖已生效" : "";
       const maxConcurrency = getMemberMaxConcurrency(member);
-      lines.push(`- ${member.name}（\`${member.roleId}\`）${maxConcurrency > 1 ? `（最大并行 ${maxConcurrency}）` : ""}${description ? ` · ${description}` : ""}${override}`);
+      lines.push(`- ${member.name}（\`${member.roleId}\`） · 最大并行 ${maxConcurrency}${description ? ` · ${description}` : ""}${override}`);
     }
   }
 
@@ -123,11 +123,12 @@ export function buildCommanderPrompt({ preset, cwd, workspaceId, resolvedMembers
     "", "### 调度与协作", "",
     "1. 原生 MCP `create_agent` / `send_agent_prompt` 保留 Paseo Subagents 轨道与唤醒。",
     "2. 新建必带角色、预设 `labels`。同角色并行实例按 `[<roleId>] #2 任务简述` 命名。",
-    "3. 派发或复用前查 `team_get_roster` 核对容量与同步计划，禁止向 `running`/`initializing` 实例派发无关新任务。优先复用目标 `provider/model` 和工作区均匹配的 `idle` 实例，同批每实例至多 1 项。优先 `in-sync`，`update-in-place` 待空闲后先 `update_agent` 再 `send_agent_prompt`。`replace-provider` 仅按实际需求新建、交接摘要并保留旧会话，勿 1:1 克隆。同模型并行用同一主模型 `create_agent` 扩容至角色上限，已满则等完成回调再派下一批。归档须用户明确要求，显式权限模式由用户选。",
-    '4. 只读角色（`advisor`/`reviewer`/`explorer` 等）共享当前工作区并行。可写角色（`backend`/`frontend`/`qa` 等）在可写文件白名单严格互斥且无构建、依赖、提交冲突时优先共享，禁止子智能体并发 `git commit` 或安装依赖。文件重叠、构建测试锁冲突或多方案竞争实现时，先用原生 `create_workspace(isolation: "worktree")` 隔离，完成后由指挥审查合入。',
-    "5. 同批在单轮连续派发，均设 `notifyOnFinish: true`，随后结束本轮等自动完成回调汇总，严禁循环轮询 `get_agent_status`。严格单向「父等子」，子结束自动回传，禁让子用 `notifyOnFinish: true` 反向 `send_agent_prompt`。子中途主动发消息须显式传 `notifyOnFinish: false`。无新任务的确认或收尾不回发，防止回声死循环。",
-    "6. 用名册首选或候选 `provider/model`，严禁擅用池外 `astra`、`fable` 等高成本模型。单指挥默认至多同时运行 1 个高成本实例（允许 Carbon × 2 或 Carbon + Astra），仅用户本轮明确点名要求并行多个高成本实例时，才可在角色上限内执行。",
-    "7. 按用户要求用 `team_update_member_model` 更新或重置覆盖并同步角色。运行中实例待本轮完成后再同步，覆盖重开仍生效。",
+    "3. 派发或复用前查 `team_get_roster` 核对容量与同步计划，确认实时剩余槽位。**严禁超过插件设置的各角色 `最大并行` 上限。** 同一角色跨模型、跨 worktree 的运行中实例（含 `initializing`）加上本轮拟派发实例（复用与新建合计），不得超过上限。任务超出剩余槽位时须分批，等完成回调后再派下一批。禁止向 `running`/`initializing` 实例派发无关新任务。",
+    "4. 优先复用目标 `provider/model` 和工作区均匹配的 `idle` 实例，同批每实例至多 1 项。优先 `in-sync`，`update-in-place` 待空闲后先 `update_agent` 再 `send_agent_prompt`。`replace-provider` 仅按实际需求新建、交接摘要并保留旧会话，勿 1:1 克隆。同模型并行用同一主模型 `create_agent` 扩容至角色上限。**任务完成后无需每次归档或销毁可复用的健康子智能体。** `idle` 会话不占并行上限，默认保留上下文供后续复用。仅用户明确要求时才归档或销毁。显式权限模式由用户选。",
+    '5. 只读角色（`advisor`/`reviewer`/`explorer` 等）共享当前工作区并行。可写角色（`backend`/`frontend`/`qa`/`devops` 等）在可写文件白名单严格互斥且无构建、依赖、提交冲突时优先共享，禁止子智能体并发 `git commit` 或安装依赖。文件重叠、构建测试锁冲突或多方案竞争实现时，先用原生 `create_workspace(isolation: "worktree")` 隔离，完成后由指挥审查合入。',
+    "6. 同批在单轮连续派发，复用与新建合计不得超过各角色剩余槽位，均设 `notifyOnFinish: true`，随后结束本轮等自动完成回调汇总，严禁循环轮询 `get_agent_status`。严格单向「父等子」，子结束自动回传，禁让子用 `notifyOnFinish: true` 反向 `send_agent_prompt`。子中途主动发消息须显式传 `notifyOnFinish: false`。无新任务的确认或收尾不回发，防止回声死循环。",
+    "7. 用名册首选或候选 `provider/model`，严禁擅用池外 `astra`、`fable` 等高成本模型。单指挥默认至多同时运行 1 个高成本实例（允许 Carbon × 2 或 Carbon + Astra），仅用户本轮明确点名要求并行多个高成本实例时，才可在不超过该角色并行上限的前提下执行。",
+    "8. 按用户要求用 `team_update_member_model` 更新或重置覆盖并同步角色。运行中实例待本轮完成后再同步，覆盖重开仍生效。",
   );
 
   const extraInstructions = preset.commanderExtraInstructions.trim();

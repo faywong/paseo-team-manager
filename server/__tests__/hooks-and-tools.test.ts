@@ -133,8 +133,10 @@ test("open skips history and background and adds the commander prompt and roster
   assert.deepEqual(result?.tools, [tool]);
   assert.equal(result?.tools[0].name, "team_get_roster");
   assert.equal(result?.appendSystemPrompt?.[0], "Existing prompt");
-  assert.match(result?.appendSystemPrompt?.[1] ?? "", /Commander/);
-  assert.doesNotMatch(result?.appendSystemPrompt?.[1] ?? "", /"modeId"/);
+  const prompt = result?.appendSystemPrompt?.[1] ?? "";
+  assert.match(prompt, /Commander/);
+  assert.match(prompt.split("### 按需角色")[0], /### 常驻团队成员[\s\S]*#### 运维与部署（`devops`）/);
+  assert.doesNotMatch(prompt, /"modeId"/);
   assert.equal(openRequest.tools.length, 0);
 });
 
@@ -175,6 +177,29 @@ test("advisor children receive read-only advice instructions without commander t
   const prompt = result?.appendSystemPrompt?.[0] ?? "";
   assert.match(prompt, /架构顾问[\s\S]*独立第二意见/);
   assert.match(prompt, /绝不编辑、创建或删除任何文件/);
+  assert.doesNotMatch(prompt, /Commander|team_get_roster|team_update_member_model/);
+});
+
+test("DevOps children receive deployment instructions and inherit the session permission mode", () => {
+  const createRequest = {
+    config: { provider: "codex", cwd, title: "[devops] 发布" },
+    metadata: { [METADATA_KEYS.roleId]: "devops" },
+  };
+  const created = applyAgentCreateBefore(createRequest, settings, homeDir, codexCatalog);
+  assert.deepEqual(created?.config, {
+    ...createRequest.config,
+    model: "auto/gpt-6.2-sol",
+    thinkingOptionId: "xhigh",
+    providerOptions: { service_tier: "default" },
+  });
+  const result = applyAgentOpenBefore({
+    ...openRequest, labels: { ...parentLabel, [LABEL_KEYS.role]: "devops" }, metadata: created?.metadata ?? {},
+  }, settings, tool, homeDir, codexCatalog);
+  assert.deepEqual(result?.tools, []);
+  const prompt = result?.appendSystemPrompt?.[0] ?? "";
+  assert.match(prompt, /运维与部署（`devops`）[\s\S]*CI\/CD/);
+  assert.match(prompt, /仅在收到明确验收通过与部署目标后执行构建、发布与上线流程/);
+  assert.match(prompt, /密钥边界与回滚预案.*禁止修改无关业务代码或泄漏敏感凭证.*健康检查与冒烟验证.*回滚方式/);
   assert.doesNotMatch(prompt, /Commander|team_get_roster|team_update_member_model/);
 });
 
@@ -221,7 +246,8 @@ test("roster returns current settings, native create parameters and live team ch
   assert.deepEqual(seenCursors, [undefined, "next"]);
   assert.equal(roster.presetId, "updated");
   assert.deepEqual(roster.members.map(({ roleId, enabled }) => [roleId, enabled]), [
-    ["backend", true], ["frontend", true], ["advisor", true], ["reviewer", false], ["qa", false], ["explorer", false],
+    ["backend", true], ["frontend", true], ["advisor", true], ["devops", true],
+    ["reviewer", false], ["qa", false], ["explorer", false],
   ]);
   assert.deepEqual(roster.members[0].createAgentParams, {
     provider: "codex/auto/gpt-6.2-sol",

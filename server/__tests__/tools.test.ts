@@ -80,7 +80,8 @@ test("the roster counts busy children by canonical role across worktrees and exc
   const running = { ...child, id: "backend-running", status: "running" as const, model: "main" };
   const idle = { ...child, id: "backend-idle", provider: "claude", model: "alternate" };
   const initializing = {
-    ...child, ...external, id: "backend-initializing", title: "[BACKEND #2] API", status: "initializing" as const, model: "main",
+    ...child, ...external, id: "backend-initializing", title: "[BACKEND #2] API",
+    status: "initializing" as const, provider: "claude", model: "alternate",
     labels: { [PARENT_AGENT_ID_LABEL]: commander.id },
   };
   const tool = createRosterTool(() => settings, homeDir, catalogCache);
@@ -94,7 +95,8 @@ test("the roster counts busy children by canonical role across worktrees and exc
   assert.equal(backend?.runningCount, 1);
   assert.equal(backend?.idleCount, 1);
   assert.equal(backend?.availableSlots, 1);
-  assert.match(spare.text ?? "", /并行上限 2 · 运行中 1\/2 · 空闲 1 · 可新派 1/);
+  assert.match(spare.text ?? "", /^  并行上限 2 · 运行中 1\/2 · 空闲 1 · 剩余槽位 1（本轮复用\+新建合计不超过 1）$/m);
+  assert.match(spare.text ?? "", /^空闲（idle）可复用子智能体不占并行上限，默认保留供后续复用，无需每次任务完成后归档。$/m);
 
   const full = await getResult([running, idle, initializing,
     { ...running, id: "unrelated", labels: { [PARENT_AGENT_ID_LABEL]: "other" } },
@@ -114,8 +116,23 @@ test("the roster counts busy children by canonical role across worktrees and exc
   assert.equal(remote?.agentWorkspaceId, external.workspaceId);
   assert.equal(remote?.cwd, external.cwd);
   assert.equal(remote?.isExternalWorktree, true);
-  assert.match(full.text ?? "", /并行上限 2 · 运行中 2\/2 · 空闲 1 · 可新派 0 · 已达并行上限，等完成回调后再派发/);
+  assert.match(full.text ?? "", /^  并行上限 2 · 运行中 2\/2 · 空闲 1 · 剩余槽位 0（已达并行上限，严禁再派发，请等完成回调）$/m);
+  assert.match(full.text ?? "", /^  并行上限 2 · 运行中 0\/2 · 空闲 0 · 剩余槽位 2（本轮复用\+新建合计不超过 2）$/m);
   assert.ok(full.text?.includes(`worktree \`${external.cwd}\``));
+});
+
+test("the roster shows single-slot capacity for core and on-demand roles and omits the retention reminder without idle children", async () => {
+  const paseo = createHost({ children: [{
+    ...child,
+    id: "devops-running",
+    status: "running",
+    labels: { ...child.labels, [LABEL_KEYS.role]: "devops" },
+  }] });
+  const tool = createRosterTool(() => DEFAULT_TEAM_SETTINGS, homeDir, catalogCache);
+  const { text = "" } = await tool.execute({}, { agent: commander, paseo, signal: new AbortController().signal });
+  assert.match(text, /^- .*`devops`，常驻.*\n  并行上限 1 · 运行中 1\/1 · 空闲 0 · 剩余槽位 0（已达并行上限，严禁再派发，请等完成回调）$/m);
+  assert.match(text, /^- .*`qa`，按需.*\n  并行上限 1 · 运行中 0\/1 · 空闲 0 · 剩余槽位 1（本轮复用\+新建合计不超过 1）$/m);
+  assert.doesNotMatch(text, /空闲（idle）可复用子智能体/);
 });
 
 test("busy children are skipped on reopen and defer both kinds of sync in the roster and update tool", async () => {

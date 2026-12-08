@@ -214,6 +214,9 @@ function formatTeamAgents({ agents, agentListError }: TeamAgentListing): string[
       lines.push("仅按实际任务需求新建替代会话，勿 1:1 克隆多个旧会话。");
     }
   }
+  if (agents.some(({ status }) => status === "idle")) {
+    lines.push("", "空闲（idle）可复用子智能体不占并行上限，默认保留供后续复用，无需每次任务完成后归档。");
+  }
   return lines;
 }
 
@@ -260,7 +263,10 @@ async function buildRosterResult(
     ...members.flatMap(({ name, roleId, enabled: memberEnabled, responsibilities, createAgentParams, status, fallbackReason,
       overriddenInSession, poolModels, maxConcurrency, runningCount, idleCount, availableSlots }) => [
       `- ${name}（\`${roleId}\`，${memberEnabled ? "常驻" : "按需"}，${status}）${overriddenInSession ? " · 当前会话覆盖" : ""}${responsibilities ? ` · ${responsibilities}` : ""}`,
-      `  并行上限 ${maxConcurrency} · 运行中 ${runningCount}/${maxConcurrency} · 空闲 ${idleCount} · 可新派 ${availableSlots}${availableSlots === 0 ? " · 已达并行上限，等完成回调后再派发" : ""}`,
+      `  并行上限 ${maxConcurrency} · 运行中 ${runningCount}/${maxConcurrency} · 空闲 ${idleCount} · 剩余槽位 ${availableSlots}` +
+        (availableSlots === 0
+          ? "（已达并行上限，严禁再派发，请等完成回调）"
+          : `（本轮复用+新建合计不超过 ${availableSlots}）`),
       `  \`${JSON.stringify(createAgentParams)}\``,
       ...formatModelPoolCandidates(poolModels).map((line) => `  ${line}`),
       ...(fallbackReason ? [`  提示：${fallbackReason}`] : []),

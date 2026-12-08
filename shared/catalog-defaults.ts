@@ -46,6 +46,11 @@ const ROLE_ALIASES: Record<string, string> = {
   architect: "advisor",
   consultant: "advisor",
   "second-opinion": "advisor",
+  ops: "devops",
+  sre: "devops",
+  deploy: "devops",
+  release: "devops",
+  infra: "devops",
   review: "reviewer",
   audit: "reviewer",
   research: "explorer",
@@ -70,6 +75,11 @@ const ROLE_PREFERENCES: Record<string, RolePreferences> = {
       { provider: "codex", modelIds: ["auto/gpt-6.2-astra"], thinkingIds: ["xhigh", "high"], allowHighCost: true },
     ],
     modelIds: ["gemini-4-carbon", "gemini-4-neon", "auto/gpt-6.2-sol"],
+    thinkingIds: ["xhigh", "high", "medium"],
+  },
+  devops: {
+    providers: ["codex", "claude", "antigravity"],
+    modelIds: ["auto/gpt-6.2-sol"],
     thinkingIds: ["xhigh", "high", "medium"],
   },
   reviewer: {

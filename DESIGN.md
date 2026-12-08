@@ -84,18 +84,24 @@
 - **红线（可配置）**：**指挥默认不直接修改项目业务代码**（允许只读检查、查看 diff/日志、跑只读诊断或验收命令），所有代码编写与修改交由对应小弟完成。
 - **协作约定**：
   - 新建子智能体时用 `labels` 标明 `paseo-team-manager.role` 和 `paseo-team-manager.preset`。同角色并行实例用 `[<roleId>] #2 任务简述` 格式命名。
-  - 派发前用 `team_get_roster` 核对容量与同步计划，优先复用目标模型和工作区均匹配的空闲实例，同批每实例接一项任务。满额后等待完成回调再派下一批。
-  - 只读角色共享工作区。可写角色仅在可写文件白名单严格互斥且无构建、依赖、提交冲突时共享，子智能体禁止并发提交或安装依赖。文件重叠、构建测试锁冲突或多方案竞争时调用 `create_workspace(isolation: "worktree")`，完成后由指挥审查合入。
+  - 指挥提示词和 `team_get_roster` 均明示常驻与按需角色的并行上限，包括上限为 `1` 的角色。派发前查实时剩余槽位与同步计划。各角色跨模型、跨 worktree 汇总占用，本轮复用与新建合计严禁超过该角色的剩余槽位。满额后等完成回调再派下一批。
+  - 优先复用目标提供方、模型和工作区均匹配的 `idle` 实例，同批每实例接一项任务。健康的 `idle` 子智能体不占并行槽位，默认保留上下文供后续复用，无需每次任务完成后归档。仅在用户明确要求时归档或销毁。
+  - 只读角色共享工作区。可写角色（`backend`、`frontend`、`qa`、`devops` 等）仅在可写文件白名单严格互斥且无构建、依赖、提交冲突时共享，子智能体禁止并发提交或安装依赖。文件重叠、构建测试锁冲突或多方案竞争时调用 `create_workspace(isolation: "worktree")`，完成后由指挥审查合入。
 
 ### 4.2 常驻角色（Core）
+
+内置 `default-fullstack` 有 7 个角色，其中 4 个常驻角色默认开启。
 
 | 角色 ID | 名称 | Provider / Model | Thinking | Mode | Features | 职责 |
 | --- | --- | --- | --- | --- | --- | --- |
 | `backend` | 后端开发 | `auto`（宿主机自适应） | 宿主机自适应 | 继承默认权限 | 宿主机自适应 | 服务端/daemon/API/数据层/算法逻辑/单元测试 |
 | `frontend` | 前端开发 | `auto`（宿主机自适应） | 宿主机自适应 | 继承默认权限 | 宿主机自适应 | UI 组件、交互体验、样式主题、跨端响应式适配 |
 | `advisor` | 架构顾问 | `auto`，首选 `antigravity/gemini-4-carbon`，候选 `codex/auto/gpt-6.2-astra` | Carbon `high`，Astra `xhigh` | 继承默认权限 | Astra 在支持时使用 `service_tier: "default"` | 只读提供架构方案、技术取舍、根因定位与独立第二意见 |
+| `devops` | 运维与部署 | `auto`，首选 `codex/auto/gpt-6.2-sol` | 首选 `xhigh` | 继承默认权限 | 支持时使用 `service_tier: "default"` | 验收通过并明确部署目标后执行构建、发布与上线，并验证健康状态和回滚方案 |
 
 架构顾问独立分析并提供推荐与风险依据，全程只读。默认模型池按宿主机实际就绪模型保留上述顺位。两个目标均不可用时，按 Antigravity、Codex、Claude 及其他就绪提供方的顺序匹配常规模型，解析状态仍为 `auto-matched`。`architect`、`consultant`、`second-opinion` 共用顾问匹配偏好。
+
+运维与部署默认并发为 `1`，在同一指挥会话内串行发布。`ops`、`sre`、`deploy`、`release` 和 `infra` 共用运维角色的模型匹配偏好。无就绪的 Codex 模型时优先使用 Claude、Antigravity，再考虑其他就绪提供方，自动匹配排除 Astra 和 Fable。
 
 ### 4.3 按需角色（On-demand）
 
@@ -105,9 +111,9 @@
 | `qa` | 测试与验收 | `auto`（宿主机自适应） | 宿主机自适应 | 继承默认权限 | 宿主机自适应 | 编写单元/集成/E2E 测试、复现 Bug、跑回归验证 |
 | `explorer` | 代码库侦察员 | `auto`（宿主机自适应） | 宿主机自适应 | 继承默认权限 | 宿主机自适应 | 代码库检索、依赖梳理、日志定位、文档整理 |
 
-预设用 `enabled` 区分常驻与按需角色。指挥按任务或用户要求调用按需角色。
+3 个按需角色默认关闭。预设用 `enabled` 区分常驻与按需角色，指挥按任务或用户要求调用按需角色。
 
-v0.5.0 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advisor`、`reviewer`、`qa`、`explorer` 顺序为 `2/2/2/2/1/3`。同模型并行使用同一首选模型，候选用于限流、不可用、深度推演或异构会诊。指挥提示词对 Astra、Fable 等高成本实例施加跨角色软限制，单指挥默认最多同时运行一个，Carbon × 2 和 Carbon + Astra 均允许。用户本轮明确点名时可以并行多个高成本实例，仍受各角色上限约束。
+v0.5.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advisor`、`devops`、`reviewer`、`qa`、`explorer` 顺序为 `2/2/2/1/2/1/3`。同模型并行使用同一首选模型，候选用于限流、不可用、深度推演或异构会诊。指挥提示词对 Astra、Fable 等高成本实例施加跨角色软限制，单指挥默认最多同时运行一个，Carbon × 2 和 Carbon + Astra 均允许。用户本轮明确点名时可以并行多个高成本实例，仍受各角色上限约束。
 
 ---
 
@@ -116,12 +122,13 @@ v0.5.0 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
 ### 5.1 共享契约（`shared/`）
 
 - `shared/settings.ts`：
-  - 使用 `defineSettings`（`scope: "host"`, `version: 6`）和 Zod schema 定义持久化配置。
+  - 使用 `defineSettings`（`scope: "host"`, `version: 7`）和 Zod schema 定义持久化配置。
     - v1 先执行既有的高成本模型迁移，替换为 `auto/gpt-6.2-sol`。
     - v2 → v3 在已保存的 `default-fullstack` 缺少 `advisor` 角色时补齐，优先插在 `frontend` 后，无 `frontend` 时追加到末尾。插入时分配未占用的稳定 ID，设 `maxConcurrency: 1`。
     - v3 → v4 只为缺少 `additionalModels` 的成员补 `[]`。单模型成员沿用 v3 指纹的序列化与哈希格式。
     - v4 → v5 保留预设内每个成员 ID 的首次出现，为后续冲突分配未占用的后缀。迁移幂等，模型配置指纹保持兼容。预设 schema 校验成员 ID 唯一性。
     - v5 → v6 为存量缺省的 `maxConcurrency` 补 `1`，保留显式值。预设内 `roleId` 忽略大小写必须唯一。迁移保留首次出现的角色 ID，为其余重名角色分配未占用的后缀。`computeTeamSyncFingerprint` 包含并发上限，`computeMemberConfigFingerprint` 沿用 v0.4.2 的单模型及有序模型池指纹，会话模型覆盖继续有效。
+    - v6 → v7 仅在已保存的 `default-fullstack` 缺少 `devops` 和 `ops`（忽略大小写）时补齐 `devops`。优先插在 `advisor` 后，其次在 `frontend` 后，均缺失时追加，并分配未占用的稳定 ID。保留既有成员的配置、并发值、模型池及会话模型覆盖指纹。未保存预设的 v6 设置沿用新的默认预设及其并行度。
     - `enabled`: 全局是否启用团队指挥模式（默认 `true`）
     - `autoApplyToNewTopLevelAgents`: 是否对新开的顶层会话自动注入（默认 `true`）
     - `excludedDirectories`: 排除目录列表（如 `~/Downloads` 默认可配置跳过，避免闲聊目录也被当成开发项目，默认可留空或提供快捷排除提示，按设置开关决定）
@@ -170,7 +177,7 @@ v0.5.0 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
     - **若是子智能体**：根据角色标签或元数据追加专属指令。无本地使能且未显式关闭时，最多等待 500 毫秒读取父指挥并继承使能。预设依次取子标签、父指挥配置和子会话有效配置。子角色提示无需目录。
     - **若是顶层指挥**：全局 `enabled: false` 是硬总闸。全局开启时再按优先级计算生效状态（会话 `metadata["paseo-team-manager.enabled"]` > 工作区/目录覆盖 > 排除目录规则 > 全局 `autoApplyToNewTopLevelAgents`）。
       - 若生效，追加指挥团队编排 `appendSystemPrompt` 并挂载两个工具。
-        - `team_get_roster` 返回生效预设、成员创建参数、会话覆盖标记与当前指挥的存活子智能体，同样覆盖派往其他工作区或 worktree 的子智能体。容量按 canonical `roleId` 汇总，`runningCount` 包含 `running` 和 `initializing`，`idleCount` 仅包含 `idle`。`availableSlots = Math.max(0, maxConcurrency - runningCount)`，空闲异构模型实例也不占用并行槽位。
+        - `team_get_roster` 返回生效预设、成员创建参数、会话覆盖标记与当前指挥的存活子智能体，同样覆盖派往其他工作区或 worktree 的子智能体。容量按 canonical `roleId` 汇总，`runningCount` 包含 `running` 和 `initializing`，`idleCount` 仅包含 `idle`。`availableSlots = Math.max(0, maxConcurrency - runningCount)`。文本在满槽时要求等待回调，有余量时标明复用与新建的合计额度，发现 `idle` 子智能体时提醒保留供后续复用。
         - `team_update_member_model` 根据用户要求更新一个角色，或清除一个或全部角色的会话覆盖。覆盖保存到当前指挥的 metadata，重开会话后继续生效。全局预设和其他会话保留各自设置。
 - 面板清除 RPC 与 `team_update_member_model` 共用按指挥 ID 串行的元数据写入队列。每次写入读取最新元数据，工具在写入前检查取消状态。
 

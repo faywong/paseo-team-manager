@@ -275,6 +275,23 @@ function createDefaultAdvisorMember(maxConcurrency: number): ParsedTeamMember {
   });
 }
 
+function createDefaultDevopsMember(): ParsedTeamMember {
+  return TeamMemberSchema.parse({
+    id: "devops",
+    roleId: "devops",
+    name: "运维与部署",
+    enabled: true,
+    provider: AUTO_PROVIDER,
+    model: "",
+    thinkingOptionId: "",
+    modeId: "",
+    features: {},
+    maxConcurrency: 1,
+    responsibilities: "负责将验收通过的项目构建、打包、发布与部署上线，配置运行环境、CI/CD 及回滚验证。",
+    rolePrompt: "仅在收到明确验收通过与部署目标后执行构建、发布与上线流程。部署前核对环境、分支/版本、配置、密钥边界与回滚预案；禁止修改无关业务代码或泄漏敏感凭证；上线后执行健康检查与冒烟验证，汇报发布版本、访问地址/状态、验证命令与回滚方式。",
+  });
+}
+
 export function createDefaultPresets(): TeamPreset[] {
   return [TeamPresetSchema.parse({
     id: "default-fullstack",
@@ -308,6 +325,7 @@ export function createDefaultPresets(): TeamPreset[] {
         rolePrompt: "以共享接口契约为准实现界面，覆盖加载、空数据和错误状态，并验证不同屏幕尺寸与主题下的交互和可读性。",
       },
       createDefaultAdvisorMember(2),
+      createDefaultDevopsMember(),
       {
         id: "reviewer",
         roleId: "reviewer",
@@ -394,6 +412,20 @@ function addBuiltInAdvisorToV2(members: unknown[]): unknown[] {
   ];
 }
 
+function addBuiltInDevopsToV6(members: unknown[]): unknown[] {
+  if (members.some((member) => hasRole(member, "devops") || hasRole(member, "ops"))) return members;
+  const devops = createDefaultDevopsMember();
+  const reserved = new Set(members.map(getMemberId).filter((id) => id !== undefined));
+  const advisorIndex = members.findIndex((member) => hasRole(member, "advisor"));
+  const anchorIndex = advisorIndex >= 0 ? advisorIndex : members.findIndex((member) => hasRole(member, "frontend"));
+  const insertAt = anchorIndex < 0 ? members.length : anchorIndex + 1;
+  return [
+    ...members.slice(0, insertAt),
+    { ...devops, id: allocateUniqueId(devops.id, reserved) },
+    ...members.slice(insertAt),
+  ];
+}
+
 function deduplicateMemberIds(members: unknown[]): unknown[] {
   const reserved = new Set(members.map(getMemberId).filter((id) => id !== undefined));
   const seen = new Set<string>();
@@ -426,8 +458,9 @@ function deduplicateMemberRoleIds(members: unknown[]): unknown[] {
 }
 
 export function migrateTeamSettings(values: unknown, fromVersion: number): unknown {
-  if (fromVersion >= 6 || !isSettingsRecord(values)) return values;
+  if (fromVersion >= 7 || !isSettingsRecord(values)) return values;
   if (values.presets === undefined) {
+    if (fromVersion >= 6) return values;
     // Persist the legacy default even for old settings that relied on implicit presets.
     const presets = createDefaultPresets().map((preset) => ({
       ...preset,
@@ -438,16 +471,19 @@ export function migrateTeamSettings(values: unknown, fromVersion: number): unkno
   if (!Array.isArray(values.presets)) return values;
   const originalPresets = values.presets;
   const presets = originalPresets.map((preset) => {
-    if (!isSettingsRecord(preset) || !Array.isArray(preset.members)) return preset;
+    if (!isSettingsRecord(preset)) return preset;
+    const isBuiltInFullstack = preset.id === "default-fullstack";
+    const savedMembers = isBuiltInFullstack && preset.members === undefined ? [] : preset.members;
+    if (!Array.isArray(savedMembers)) return preset;
 
-    let members: unknown[] = preset.members;
+    let members: unknown[] = savedMembers;
     if (fromVersion < 2) {
       members = members.map((member) => {
         if (!isSettingsRecord(member) || typeof member.model !== "string" || !/(astra|fable)/i.test(member.model)) return member;
         return { ...member, model: "auto/gpt-6.2-sol" };
       });
     }
-    if (fromVersion < 3 && preset.id === "default-fullstack") {
+    if (fromVersion < 3 && isBuiltInFullstack) {
       members = addBuiltInAdvisorToV2(members);
     }
     if (fromVersion < 4 && members.some((member) => isSettingsRecord(member) && !Object.hasOwn(member, "additionalModels"))) {
@@ -457,11 +493,12 @@ export function migrateTeamSettings(values: unknown, fromVersion: number): unkno
     }
     if (fromVersion < 5) members = deduplicateMemberIds(members);
     members = deduplicateMemberRoleIds(members);
-    if (members.some((member) => isSettingsRecord(member) && member.maxConcurrency === undefined)) {
+    if (fromVersion < 6 && members.some((member) => isSettingsRecord(member) && member.maxConcurrency === undefined)) {
       members = members.map((member) => isSettingsRecord(member) && member.maxConcurrency === undefined
         ? { ...member, maxConcurrency: 1 }
         : member);
     }
+    if (isBuiltInFullstack) members = addBuiltInDevopsToV6(members);
     return members === preset.members ? preset : { ...preset, members };
   });
   return presets.every((preset, index) => preset === originalPresets[index]) ? values : { ...values, presets };
@@ -470,7 +507,7 @@ export function migrateTeamSettings(values: unknown, fromVersion: number): unkno
 export const teamSettings = defineSettings({
   id: SETTINGS_ID,
   scope: "host",
-  version: 6,
+  version: 7,
   schema: teamSettingsSchema,
   migrate: migrateTeamSettings,
 });
